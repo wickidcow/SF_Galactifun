@@ -46,6 +46,12 @@ public final class Galactifun extends AbstractAddon {
         super("Slimefun-Addon-Community", "Galactifun", "master", "auto-update");
     }
 
+    @Nonnull
+    @Override
+    public String getBugTrackerURL() {
+        return "https://github.com/wickidcow/SF_Galactifun/issues";
+    }
+
     public static AlienManager alienManager() {
         return instance.alienManager;
     }
@@ -109,9 +115,9 @@ public final class Galactifun extends AbstractAddon {
             log(Level.INFO,
                     "################# Galactifun " + getPluginVersion() + " #################",
                     "",
-                    "Galactifun is open source, you can contribute or report bugs at:",
-                    getBugTrackerURL(),
-                    "Maintained Slimefun Legacy fork: https://github.com/wickidcow/SF_Galactifun",
+                    "To the stars and beyond! | Maintained by wickidcow",
+                    "Original Galactifun by Seggan and the Slimefun Addon Community",
+                    "Report issues: " + getBugTrackerURL(),
                     "",
                     "###################################################"
             );
