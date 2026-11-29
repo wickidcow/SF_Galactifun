@@ -244,7 +244,7 @@ public abstract class AbstractAddon extends JavaPlugin implements SlimefunAddon 
 
     @Nonnull
     @Override
-    public final String getBugTrackerURL() {
+    public String getBugTrackerURL() {
         return bugTrackerURL;
     }
 
