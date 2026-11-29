@@ -115,7 +115,7 @@ public final class Galactifun extends AbstractAddon {
             log(Level.INFO,
                     "################# Galactifun " + getPluginVersion() + " #################",
                     "",
-                    "To the stars and beyond! | Maintained by wickidcow",
+                    "✦ 🚀 Galactifun loaded ✦ | Maintained by wickidcow",
                     "Original Galactifun by Seggan and the Slimefun Addon Community",
                     "Report issues: " + getBugTrackerURL(),
                     "",
