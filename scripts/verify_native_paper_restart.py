@@ -143,6 +143,8 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Galactifun threw during enable on cycle {cycle}")
     if "NATIVE_ALIEN_POLICY_FAIL" in output or "NATIVE_ALIEN_POLICY_PASS" not in output:
         raise RuntimeError(f"Real native Martian/Titan King distance policy failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
+    if output.count("NATIVE_PARTICLE_OVERLOADS_PASS") != 1:
+        raise RuntimeError(f"Galactifun particle overload probe failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
     print(f"Native Paper 26.3 cycle {cycle}: Galactifun enabled and stopped cleanly")
 
 
@@ -184,7 +186,8 @@ def main() -> None:
                 raise AssertionError(f"Existing stargates.yml bytes changed on cycle {cycle}")
     print("PASS: native Paper 26.3 enabled Galactifun twice; original stargates.yml remains byte-exact")
     print("PASS: real native Martian and Titan King spawn with expected distance-despawn flags on both boots")
-    print("LIMITATION: unloaded-chunk entity retention and long-range in-game player tests remain outstanding")
+    print("PASS: real Paper accepts all five data-free ASH, SOUL_FIRE_FLAME and SMOKE particle overload calls on both boots")
+    print("LIMITATION: player-driven rocket launches, event context, unloaded-chunk retention and Folia region safety remain untested")
 
 
 if __name__ == "__main__":
