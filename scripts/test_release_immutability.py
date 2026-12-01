@@ -7,6 +7,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PUSH = "  push:\n    branches: [master]\n"
+CONDITION = "    if: >-\n      (github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref == 'refs/heads/master') ||\n      (github.event_name == 'push' && github.ref == 'refs/heads/master' &&\n       contains(github.event.head_commit.message, '[release-galactifun-1.0.9]'))"
 
 
 class PolicyError(ValueError):
@@ -21,14 +23,29 @@ def verify_policy(build: str, release: str) -> None:
         raise PolicyError("Normal build must retain its canonical raw JAR artifact")
     if "gh release " in build or "gh api repos/" in build:
         raise PolicyError("Normal build must never publish or mutate releases")
-    if re.search(r"(?m)^  (?:push|pull_request|schedule|workflow_run):", release):
-        raise PolicyError("Release workflow may be invoked manually only")
+    if release.count(PUSH) != 1 or len(re.findall(r"(?m)^  push:", release)) != 1:
+        raise PolicyError("Only the exact master push trigger is allowed")
+    if re.search(r"(?m)^  (?:pull_request|schedule|workflow_run):", release):
+        raise PolicyError("Unexpected release workflow event")
     if "  workflow_dispatch:" not in release:
         raise PolicyError("Release workflow needs explicit manual dispatch")
     if "type: boolean" not in release or "default: false" not in release:
         raise PolicyError("Release must require an explicit disabled-by-default publish input")
-    if "if: inputs.publish == true" not in release:
-        raise PolicyError("Release job must require affirmative publish input")
+    if release.count(CONDITION) != 1:
+        raise PolicyError("Release job must require manual confirmation or exact version marker")
+    for guard in (
+        'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
+        "test \"$VERSION\" = '1.0.9'",
+        "git log -1 --format=%B | grep -Fq '[release-galactifun-1.0.9]'",
+        "elif ! grep -Fq 'HTTP 404'",
+        'gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA"',
+        'gh release create "$TAG" "$JAR" --verify-tag',
+        'cmp "$JAR" "verified-release/$OUTPUT_NAME"',
+    ):
+        if guard not in release:
+            raise PolicyError("Missing marker guard: " + guard)
+    if release.count('test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq \'.object.sha\')" = "$GITHUB_SHA"') != 2:
+        raise PolicyError("Exact current master must be verified twice")
     if "--clobber" in release or "gh release delete-asset" in release or "gh release upload" in release:
         raise PolicyError("An existing release asset may never be rewritten")
     if "REQUESTED_TAG: ${{ inputs.tag }}" not in release:
@@ -103,7 +120,15 @@ class ReleaseImmutabilityTest(unittest.TestCase):
 
     def test_publish_is_explicit_not_implicit(self):
         with self.assertRaises(PolicyError):
-            verify_policy(self.build, self.release.replace("if: inputs.publish == true", "if: always()"))
+            verify_policy(self.build, self.release.replace(CONDITION, "    if: always()"))
+
+    def test_marker_must_be_version_specific(self):
+        with self.assertRaises(PolicyError):
+            verify_policy(self.build, self.release.replace(CONDITION, CONDITION.replace("[release-galactifun-1.0.9]", "[release]")))
+
+    def test_downloaded_bytes_must_match(self):
+        with self.assertRaises(PolicyError):
+            verify_policy(self.build, self.release.replace('cmp "$JAR" "verified-release/$OUTPUT_NAME"', 'true'))
 
     def test_existing_release_is_a_terminal_blocker(self):
         with self.assertRaises(PolicyError):
