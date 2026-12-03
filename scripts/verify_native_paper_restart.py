@@ -166,13 +166,24 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--plugin", type=Path, required=True)
     parser.add_argument("--core", type=Path, required=True)
+    parser.add_argument("--evidence", type=Path, default=Path("build/native-evidence"))
+    parser.add_argument("--core-source", default=None)
     args = parser.parse_args()
     plugin, core = args.plugin.resolve(), args.core.resolve()
     for jar in (plugin, core):
         if not jar.is_file() or jar.stat().st_size < 1000:
             raise RuntimeError(f"Missing real plugin JAR: {jar}")
-    evidence = Path("build/native-evidence").resolve()
+    evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        "paper_build": PAPER_BUILD,
+        "paper_sha256": PAPER_SHA256,
+        "core_source": args.core_source,
+        "core_sha256": hashlib.sha256(core.read_bytes()).hexdigest(),
+        "plugin_sha256": hashlib.sha256(plugin.read_bytes()).hexdigest(),
+        "addon_checkout": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    }
+    (evidence / "inputs.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="galactifun-paper263-native-") as folder:
         root = Path(folder)
         server_jar = root / "paper-26.3-249.jar"

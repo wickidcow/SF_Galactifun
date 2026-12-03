@@ -18,7 +18,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 55
     steps:
       - name: Checkout Galactifun
         uses: actions/checkout@v6
@@ -106,6 +106,69 @@ jobs:
           name: paper-26.3-native-startup-restart
           path: build/native-evidence/*.log
           if-no-files-found: warn
+
+      - name: Download immutable v83 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          CORE=".ci/Slimefun-Legacy4.1.83.jar"
+          curl --fail --location --silent --show-error \
+            https://github.com/wickidcow/Slimefun-Legacy/releases/download/v4.1.83/Slimefun-Legacy4.1.83.jar \
+            --output "$CORE"
+          echo "1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73  $CORE" | sha256sum --check --strict
+      - name: Compile against official v83
+        run: ./gradlew clean compileJava test --no-daemon -PslimefunCoreJar=.ci/Slimefun-Legacy4.1.83.jar -PpaperVersion=26.3.build.205-stable -PtargetJvm=25 -PprojectVersion=1.0.9
+      - name: Native cargo and restart with immutable v83
+        timeout-minutes: 12
+        run: >-
+          python3 scripts/verify_native_paper_restart.py
+          --plugin "dist/${OUTPUT_NAME}"
+          --core .ci/Slimefun-Legacy4.1.83.jar
+          --evidence .ci/evidence-v83
+      - name: Retain official v83 native evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: paper-26.3-official-v83-cargo
+          path: .ci/evidence-v83/
+          if-no-files-found: warn
+          include-hidden-files: true
+      - name: Checkout exact reviewed core candidate
+        uses: actions/checkout@v6
+        with:
+          repository: wickidcow/Slimefun-Legacy
+          ref: 2a0296f51effc6b28f9d6eee40ae50169df6b3d5
+          path: .ci/core-candidate
+          persist-credentials: false
+      - name: Build source-bound core runtime
+        shell: bash
+        working-directory: .ci/core-candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "2a0296f51effc6b28f9d6eee40ae50169df6b3d5"
+          chmod +x gradlew
+          ./gradlew shadowJar --no-daemon -PprojectVersion=4.1.84
+          test -f build/libs/Slimefun-4.1.84.jar
+          cp build/libs/Slimefun-4.1.84.jar ../core-candidate.jar
+          sha256sum ../core-candidate.jar
+      - name: Compile against exact core candidate
+        run: ./gradlew clean compileJava test --no-daemon -PslimefunCoreJar=.ci/core-candidate.jar -PpaperVersion=26.3.build.205-stable -PtargetJvm=25 -PprojectVersion=1.0.9
+      - name: Native cargo and restart with exact core candidate
+        timeout-minutes: 12
+        run: >-
+          python3 scripts/verify_native_paper_restart.py
+          --plugin "dist/${OUTPUT_NAME}"
+          --core .ci/core-candidate.jar
+          --evidence .ci/evidence-candidate
+          --core-source 2a0296f51effc6b28f9d6eee40ae50169df6b3d5
+      - name: Retain exact candidate native evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: paper-26.3-core-candidate-cargo
+          path: .ci/evidence-candidate/
+          if-no-files-found: warn
+          include-hidden-files: true
 
       - name: Upload canonical raw JAR artifact
         uses: actions/upload-artifact@v7
