@@ -204,8 +204,11 @@ public final class LaunchPadCore extends TickingMenuBlock {
                 continue;
             }
 
-            cargo.add(item.clone());
-            menu.consumeItem(slot, item.getAmount());
+            // Cargo is physical inventory, not a recipe input. Virtual consumption can
+            // retain or transform the source stack while the full clone is delivered.
+            ItemStack payload = item.clone();
+            menu.replaceExistingItem(slot, null);
+            cargo.add(payload);
         }
         return cargo;
     }

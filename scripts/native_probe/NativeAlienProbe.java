@@ -37,6 +37,7 @@ public final class NativeAlienProbe extends JavaPlugin {
     }
 
     private void verify() {
+        String stage = "NATIVE_ALIEN_POLICY";
         try {
             Plugin galactifun = Bukkit.getPluginManager().getPlugin("Galactifun");
             if (galactifun == null || !galactifun.isEnabled()) {
@@ -49,12 +50,14 @@ public final class NativeAlienProbe extends JavaPlugin {
             verifyAlien(find.invoke(manager, "MARTIAN"), world, true);
             verifyAlien(find.invoke(manager, "TITAN_KING"), world, false);
             getLogger().info("NATIVE_ALIEN_POLICY_PASS");
+            stage = "NATIVE_PARTICLE_OVERLOADS";
             verifyParticleOverloads(world);
             getLogger().info("NATIVE_PARTICLE_OVERLOADS_PASS");
+            stage = "NATIVE_LAUNCH_CARGO_CONSERVATION";
             verifyLaunchCargo(galactifun, world);
             getLogger().info("NATIVE_LAUNCH_CARGO_CONSERVATION_PASS");
         } catch (Throwable failure) {
-            getLogger().log(Level.SEVERE, "NATIVE_ALIEN_POLICY_FAIL", failure);
+            getLogger().log(Level.SEVERE, stage + "_FAIL", failure);
         }
     }
 
@@ -70,15 +73,33 @@ public final class NativeAlienProbe extends JavaPlugin {
         NamespacedKey owner = new NamespacedKey(this, "launch_owner");
         NamespacedKey ledger = new NamespacedKey(this, "launch_ledger");
         boolean allPassed = true;
+        int cycle = Integer.getInteger("galactifun.probe.cycle", 0);
+        if (cycle != 1 && cycle != 2) throw new IllegalStateException("Missing native cycle");
         int index = 0;
         for (String variant : List.of("ordinary", "same_owner_noop", "different_owner_noop",
                 "same_owner_partial", "different_owner_partial")) {
-            Location location = world.getSpawnLocation().clone();
-            location.setX(location.getBlockX() + 32 + 16 * index++);
-            location.setY(Math.max(world.getMinHeight() + 8, 64));
-            location.setZ(location.getBlockZ() + 32);
-            // On the second boot choose a fresh disposable location, not the persisted pad.
-            if (controller.getBlockData(location) != null) location.add(0, 0, 32);
+            Location location = new Location(world, 32 + 16 * index++, Math.max(world.getMinHeight() + 8, 64), 32);
+            if (cycle == 2) {
+                var oldChunk = location.getChunk();
+                oldChunk.addPluginChunkTicket(this);
+                controller.getChunkData(oldChunk);
+                var oldData = controller.getBlockData(location);
+                if (oldData == null || !pad.getId().equals(oldData.getSfId()))
+                    throw new IllegalStateException("Previous launch pad missing after restart: " + variant);
+                if (!oldData.isDataLoaded()) controller.loadBlockData(oldData);
+                var oldMenu = oldData.getBlockMenu();
+                if (!oldData.isDataLoaded() || oldMenu == null)
+                    throw new IllegalStateException("Previous launch pad menu unavailable: " + variant);
+                for (int slot = 0; slot < 36; slot++) {
+                    if (!empty(oldMenu.getItemInSlot(slot)))
+                        throw new AssertionError("Cargo reappeared after restart: " + variant + " slot " + slot);
+                }
+                if (!exact(new ItemStack(Material.LAVA_BUCKET), oldMenu.getItemInSlot(49))
+                        || !((List<?>) take.invoke(null, location.getBlock().getRelative(BlockFace.UP))).isEmpty())
+                    throw new AssertionError("Restart fuel or repeat delivery changed: " + variant);
+                getLogger().info("NATIVE_LAUNCH_CARGO_RESTART_PASS " + variant);
+                location.add(0, 0, 32);
+            }
             var chunk = location.getChunk();
             chunk.addPluginChunkTicket(this);
             controller.getChunkData(chunk);
@@ -141,12 +162,13 @@ public final class NativeAlienProbe extends JavaPlugin {
                     && exact(expected.get(1), delivered.get(1));
             boolean sourceEmpty = empty(menu.getItemInSlot(0)) && empty(menu.getItemInSlot(35));
             boolean fuelExact = exact(fuel, menu.getItemInSlot(49));
-            boolean pass = deliveryExact && sourceEmpty && fuelExact && calls.get() == 0;
+            boolean repeatEmpty = ((List<?>) take.invoke(null, block.getRelative(BlockFace.UP))).isEmpty();
+            boolean pass = deliveryExact && sourceEmpty && fuelExact && repeatEmpty && calls.get() == 0;
             allPassed &= pass;
             ItemStack retained = menu.getItemInSlot(0);
             getLogger().info("NATIVE_LAUNCH_CARGO_CASE " + variant + " pass=" + pass
                     + " deliveryExact=" + deliveryExact + " sourceEmpty=" + sourceEmpty
-                    + " fuelExact=" + fuelExact + " virtualCalls=" + calls.get()
+                    + " fuelExact=" + fuelExact + " repeatEmpty=" + repeatEmpty + " virtualCalls=" + calls.get()
                     + " retainedAmount=" + (empty(retained) ? 0 : retained.getAmount()));
             // Disposable fixtures only; never clear real player or server inventories.
         }

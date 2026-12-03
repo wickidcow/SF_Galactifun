@@ -106,7 +106,7 @@ def compile_native_probe(root: Path, plugins: Path) -> None:
 
 
 def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> None:
-    command = ["java", "-Xms512M", "-Xmx2G", "-jar", str(paper_jar), "nogui"]
+    command = ["java", "-Xms512M", "-Xmx2G", f"-Dgalactifun.probe.cycle={cycle}", "-jar", str(paper_jar), "nogui"]
     process = subprocess.Popen(
         command, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1
@@ -155,8 +155,10 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Real native Martian/Titan King distance policy failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
     if output.count("NATIVE_PARTICLE_OVERLOADS_PASS") != 1:
         raise RuntimeError(f"Galactifun particle overload probe failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
-    if output.count("NATIVE_LAUNCH_CARGO_CONSERVATION_PASS") != 1:
+    if "NATIVE_LAUNCH_CARGO_CONSERVATION_FAIL" in output or output.count("NATIVE_LAUNCH_CARGO_CONSERVATION_PASS") != 1:
         raise RuntimeError(f"Galactifun native physical launch cargo conservation failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
+    if output.count("NATIVE_LAUNCH_CARGO_RESTART_PASS ") != (5 if cycle == 2 else 0):
+        raise RuntimeError(f"Galactifun cargo restart receipt mismatch on cycle {cycle}")
     print(f"Native Paper 26.3 cycle {cycle}: Galactifun enabled and stopped cleanly")
 
 
@@ -199,7 +201,8 @@ def main() -> None:
     print("PASS: native Paper 26.3 enabled Galactifun twice; original stargates.yml remains byte-exact")
     print("PASS: real native Martian and Titan King spawn with expected distance-despawn flags on both boots")
     print("PASS: real Paper accepts all five data-free ASH, SOUL_FIRE_FLAME and SMOKE particle overload calls on both boots")
-    print("LIMITATION: player-driven rocket launches, event context, unloaded-chunk retention and Folia region safety remain untested")
+    print("PASS: five native launch cargo variants debit physical storage exactly, including restart and repeat take")
+    print("LIMITATION: player-driven rocket launches, event context, destination delivery, unloaded-chunk retention and Folia region safety remain untested")
 
 
 if __name__ == "__main__":
