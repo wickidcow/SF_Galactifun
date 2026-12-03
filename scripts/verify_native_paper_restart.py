@@ -77,7 +77,17 @@ def compile_native_probe(root: Path, plugins: Path) -> None:
     adventure_jars = sorted(Path.home().glob(".gradle/caches/modules-2/files-2.1/net.kyori/*/*/*/*.jar"))
     if not adventure_jars:
         raise RuntimeError("Kyori Adventure Paper API compile dependencies were not resolved")
-    classpath = os.pathsep.join([str(api_paths[0]), str((plugins / "Slimefun-Legacy.jar").resolve())] + [str(jar) for jar in adventure_jars])
+    # Core and Paper signatures also reference JetBrains annotations (javac
+    # 25 fails with CompletionFailure if absent) and Guava.
+    cache = Path.home() / ".gradle/caches/modules-2/files-2.1"
+    annotation_jars = sorted(cache.glob("org.jetbrains/annotations/*/*/*.jar"))
+    if not annotation_jars:
+        raise RuntimeError("JetBrains annotation compile dependency was not resolved")
+    guava_jars = sorted(cache.glob("com.google.guava/*/*/*/*.jar"))
+    classpath = os.pathsep.join(
+        [str(api_paths[0]), str((plugins / "Slimefun-Legacy.jar").resolve())]
+        + [str(jar) for jar in adventure_jars + annotation_jars + guava_jars]
+    )
     subprocess.run(
         ["javac", "--release", "21", "-encoding", "UTF-8",
          "-cp", classpath, "-d", str(classes), str(source)],
