@@ -77,7 +77,7 @@ def compile_native_probe(root: Path, plugins: Path) -> None:
     adventure_jars = sorted(Path.home().glob(".gradle/caches/modules-2/files-2.1/net.kyori/*/*/*/*.jar"))
     if not adventure_jars:
         raise RuntimeError("Kyori Adventure Paper API compile dependencies were not resolved")
-    classpath = os.pathsep.join([str(api_paths[0])] + [str(jar) for jar in adventure_jars])
+    classpath = os.pathsep.join([str(api_paths[0]), str((plugins / "Slimefun-Legacy.jar").resolve())] + [str(jar) for jar in adventure_jars])
     subprocess.run(
         ["javac", "--release", "21", "-encoding", "UTF-8",
          "-cp", classpath, "-d", str(classes), str(source)],
@@ -145,6 +145,8 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Real native Martian/Titan King distance policy failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
     if output.count("NATIVE_PARTICLE_OVERLOADS_PASS") != 1:
         raise RuntimeError(f"Galactifun particle overload probe failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
+    if output.count("NATIVE_LAUNCH_CARGO_CONSERVATION_PASS") != 1:
+        raise RuntimeError(f"Galactifun native physical launch cargo conservation failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     print(f"Native Paper 26.3 cycle {cycle}: Galactifun enabled and stopped cleanly")
 
 

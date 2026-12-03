@@ -1,6 +1,23 @@
 package test.galactifun;
 
 import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
+import net.kyori.adventure.text.Component;
+import io.github.thebusybiscuit.slimefun4.api.items.ItemGroup;
+import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItem;
+import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItemStack;
+import io.github.thebusybiscuit.slimefun4.api.items.virtual.VirtualItemHandler;
+import io.github.thebusybiscuit.slimefun4.api.recipes.RecipeType;
+import io.github.thebusybiscuit.slimefun4.implementation.Slimefun;
 import java.util.logging.Level;
 
 import org.bukkit.Bukkit;
@@ -34,9 +51,114 @@ public final class NativeAlienProbe extends JavaPlugin {
             getLogger().info("NATIVE_ALIEN_POLICY_PASS");
             verifyParticleOverloads(world);
             getLogger().info("NATIVE_PARTICLE_OVERLOADS_PASS");
+            verifyLaunchCargo(galactifun, world);
+            getLogger().info("NATIVE_LAUNCH_CARGO_CONSERVATION_PASS");
         } catch (Throwable failure) {
             getLogger().log(Level.SEVERE, "NATIVE_ALIEN_POLICY_FAIL", failure);
         }
+    }
+
+
+    /** Native physical launch cargo, not a connected-player launch or destination delivery test. */
+    private void verifyLaunchCargo(Plugin galactifun, World world) throws Exception {
+        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+        var pad = SlimefunItem.getById("LAUNCH_PAD_CORE");
+        if (pad == null) throw new IllegalStateException("Registered launch pad missing");
+        var take = galactifun.getClass().getClassLoader()
+                .loadClass("io.github.addoncommunity.galactifun.base.items.LaunchPadCore")
+                .getMethod("takeVisibleCargoForLaunch", Block.class);
+        NamespacedKey owner = new NamespacedKey(this, "launch_owner");
+        NamespacedKey ledger = new NamespacedKey(this, "launch_ledger");
+        boolean allPassed = true;
+        int index = 0;
+        for (String variant : List.of("ordinary", "same_owner_noop", "different_owner_noop",
+                "same_owner_partial", "different_owner_partial")) {
+            Location location = world.getSpawnLocation().clone();
+            location.setX(location.getBlockX() + 32 + 16 * index++);
+            location.setY(Math.max(world.getMinHeight() + 8, 64));
+            location.setZ(location.getBlockZ() + 32);
+            // On the second boot choose a fresh disposable location, not the persisted pad.
+            if (controller.getBlockData(location) != null) location.add(0, 0, 32);
+            var chunk = location.getChunk();
+            chunk.addPluginChunkTicket(this);
+            controller.getChunkData(chunk);
+            Block block = location.getBlock();
+            block.setType(pad.getItem().getType(), false);
+            var data = controller.createBlock(block.getLocation(), pad.getId());
+            var menu = data.getBlockMenu();
+            if (!data.isDataLoaded() || menu == null)
+                throw new IllegalStateException("Native launch-pad menu not loaded");
+            ItemStack incoming = new ItemStack(Material.DIAMOND, 9);
+            incoming.editMeta(meta -> {
+                meta.displayName(Component.text("Native launch cargo " + variant));
+                meta.getPersistentDataContainer().set(owner, PersistentDataType.STRING, "original-owner");
+                meta.getPersistentDataContainer().set(ledger, PersistentDataType.LONG, 9007199254741111L);
+            });
+            AtomicInteger calls = new AtomicInteger();
+            boolean virtual = !variant.equals("ordinary");
+            if (virtual) {
+                String id = "TEST_GALACTIFUN_CARGO_" + variant.toUpperCase(Locale.ROOT);
+                SlimefunItem fixture = new SlimefunItem(
+                        new ItemGroup(new NamespacedKey(this, "cargo_" + variant), new ItemStack(Material.BOOK)),
+                        new SlimefunItemStack(id, Material.DIAMOND, "Native virtual cargo"),
+                        RecipeType.ENHANCED_CRAFTING_TABLE, new ItemStack[9]);
+                fixture.addItemHandler(new VirtualItemHandler() {
+                    @Override public boolean isVirtualItem(ItemStack item) {
+                        return item != null && id.equals(Slimefun.getItemDataService().getItemData(item).orElse(null));
+                    }
+                    @Override public ItemResult consume(ItemStack item, int amount, boolean replace, ConsumeContext context) {
+                        calls.incrementAndGet();
+                        ItemStack changed = item.clone();
+                        if (variant.endsWith("partial")) changed.setAmount(4);
+                        if (variant.startsWith("different")) changed.editMeta(meta ->
+                                meta.getPersistentDataContainer().set(owner, PersistentDataType.STRING, "different-owner"));
+                        return ItemResult.handled(changed);
+                    }
+                });
+                Slimefun.getRegistry().getSlimefunItemIds().put(id, fixture);
+                Slimefun.getItemDataService().setItemData(incoming, id);
+                // First prove the actual native core resolves and invokes this virtual handler.
+                menu.replaceExistingItem(0, incoming.clone());
+                menu.consumeItem(0, incoming.getAmount());
+                ItemStack expected = incoming.clone();
+                if (variant.endsWith("partial")) expected.setAmount(4);
+                if (variant.startsWith("different")) expected.editMeta(meta ->
+                        meta.getPersistentDataContainer().set(owner, PersistentDataType.STRING, "different-owner"));
+                if (calls.get() != 1 || !exact(expected, menu.getItemInSlot(0)))
+                    throw new IllegalStateException("Native core virtual control did not reproduce: " + variant);
+                calls.set(0);
+            }
+            ItemStack second = new ItemStack(Material.EMERALD, 7);
+            second.editMeta(meta -> meta.getPersistentDataContainer().set(owner, PersistentDataType.STRING, "second"));
+            ItemStack fuel = new ItemStack(Material.LAVA_BUCKET);
+            menu.replaceExistingItem(0, incoming.clone());
+            menu.replaceExistingItem(35, second.clone());
+            menu.replaceExistingItem(49, fuel.clone());
+            List<ItemStack> expected = List.of(incoming.clone(), second.clone());
+            @SuppressWarnings("unchecked")
+            List<ItemStack> delivered = (List<ItemStack>) take.invoke(null, block.getRelative(BlockFace.UP));
+            boolean deliveryExact = delivered.size() == 2 && exact(expected.get(0), delivered.get(0))
+                    && exact(expected.get(1), delivered.get(1));
+            boolean sourceEmpty = empty(menu.getItemInSlot(0)) && empty(menu.getItemInSlot(35));
+            boolean fuelExact = exact(fuel, menu.getItemInSlot(49));
+            boolean pass = deliveryExact && sourceEmpty && fuelExact && calls.get() == 0;
+            allPassed &= pass;
+            ItemStack retained = menu.getItemInSlot(0);
+            getLogger().info("NATIVE_LAUNCH_CARGO_CASE " + variant + " pass=" + pass
+                    + " deliveryExact=" + deliveryExact + " sourceEmpty=" + sourceEmpty
+                    + " fuelExact=" + fuelExact + " virtualCalls=" + calls.get()
+                    + " retainedAmount=" + (empty(retained) ? 0 : retained.getAmount()));
+            // Disposable fixtures only; never clear real player or server inventories.
+        }
+        if (!allPassed) throw new AssertionError("Actual LaunchPadCore physical cargo transfer violated exact debit or virtual-handler isolation");
+    }
+
+    private static boolean empty(ItemStack item) {
+        return item == null || item.getType().isAir() || item.getAmount() <= 0;
+    }
+
+    private static boolean exact(ItemStack expected, ItemStack actual) {
+        return !empty(actual) && Arrays.equals(expected.serializeAsBytes(), actual.serializeAsBytes());
     }
 
     private static void verifyParticleOverloads(World world) {
