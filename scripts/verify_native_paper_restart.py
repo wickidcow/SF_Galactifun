@@ -77,7 +77,17 @@ def compile_native_probe(root: Path, plugins: Path) -> None:
     adventure_jars = sorted(Path.home().glob(".gradle/caches/modules-2/files-2.1/net.kyori/*/*/*/*.jar"))
     if not adventure_jars:
         raise RuntimeError("Kyori Adventure Paper API compile dependencies were not resolved")
-    classpath = os.pathsep.join([str(api_paths[0])] + [str(jar) for jar in adventure_jars])
+    # Core and Paper signatures also reference JetBrains annotations (javac
+    # 25 fails with CompletionFailure if absent) and Guava.
+    cache = Path.home() / ".gradle/caches/modules-2/files-2.1"
+    annotation_jars = sorted(cache.glob("org.jetbrains/annotations/*/*/*.jar"))
+    if not annotation_jars:
+        raise RuntimeError("JetBrains annotation compile dependency was not resolved")
+    guava_jars = sorted(cache.glob("com.google.guava/*/*/*/*.jar"))
+    classpath = os.pathsep.join(
+        [str(api_paths[0]), str((plugins / "Slimefun-Legacy.jar").resolve())]
+        + [str(jar) for jar in adventure_jars + annotation_jars + guava_jars]
+    )
     subprocess.run(
         ["javac", "--release", "21", "-encoding", "UTF-8",
          "-cp", classpath, "-d", str(classes), str(source)],
@@ -96,7 +106,7 @@ def compile_native_probe(root: Path, plugins: Path) -> None:
 
 
 def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> None:
-    command = ["java", "-Xms512M", "-Xmx2G", "-jar", str(paper_jar), "nogui"]
+    command = ["java", "-Xms512M", "-Xmx2G", f"-Dgalactifun.probe.cycle={cycle}", "-jar", str(paper_jar), "nogui"]
     process = subprocess.Popen(
         command, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1
@@ -145,6 +155,10 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Real native Martian/Titan King distance policy failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
     if output.count("NATIVE_PARTICLE_OVERLOADS_PASS") != 1:
         raise RuntimeError(f"Galactifun particle overload probe failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
+    if "NATIVE_LAUNCH_CARGO_CONSERVATION_FAIL" in output or output.count("NATIVE_LAUNCH_CARGO_CONSERVATION_PASS") != 1:
+        raise RuntimeError(f"Galactifun native physical launch cargo conservation failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
+    if output.count("NATIVE_LAUNCH_CARGO_RESTART_PASS ") != (5 if cycle == 2 else 0):
+        raise RuntimeError(f"Galactifun cargo restart receipt mismatch on cycle {cycle}")
     print(f"Native Paper 26.3 cycle {cycle}: Galactifun enabled and stopped cleanly")
 
 
@@ -152,13 +166,24 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--plugin", type=Path, required=True)
     parser.add_argument("--core", type=Path, required=True)
+    parser.add_argument("--evidence", type=Path, default=Path("build/native-evidence"))
+    parser.add_argument("--core-source", default=None)
     args = parser.parse_args()
     plugin, core = args.plugin.resolve(), args.core.resolve()
     for jar in (plugin, core):
         if not jar.is_file() or jar.stat().st_size < 1000:
             raise RuntimeError(f"Missing real plugin JAR: {jar}")
-    evidence = Path("build/native-evidence").resolve()
+    evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        "paper_build": PAPER_BUILD,
+        "paper_sha256": PAPER_SHA256,
+        "core_source": args.core_source,
+        "core_sha256": hashlib.sha256(core.read_bytes()).hexdigest(),
+        "plugin_sha256": hashlib.sha256(plugin.read_bytes()).hexdigest(),
+        "addon_checkout": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    }
+    (evidence / "inputs.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="galactifun-paper263-native-") as folder:
         root = Path(folder)
         server_jar = root / "paper-26.3-249.jar"
@@ -187,7 +212,8 @@ def main() -> None:
     print("PASS: native Paper 26.3 enabled Galactifun twice; original stargates.yml remains byte-exact")
     print("PASS: real native Martian and Titan King spawn with expected distance-despawn flags on both boots")
     print("PASS: real Paper accepts all five data-free ASH, SOUL_FIRE_FLAME and SMOKE particle overload calls on both boots")
-    print("LIMITATION: player-driven rocket launches, event context, unloaded-chunk retention and Folia region safety remain untested")
+    print("PASS: five native launch cargo variants debit physical storage exactly, including restart and repeat take")
+    print("LIMITATION: player-driven rocket launches, event context, destination delivery, unloaded-chunk retention and Folia region safety remain untested")
 
 
 if __name__ == "__main__":
