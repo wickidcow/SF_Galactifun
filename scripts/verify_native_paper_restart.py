@@ -163,6 +163,8 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
             or output.count("NATIVE_ROCKET_FUEL_ADMISSION_PASS") != 1
             or output.count("NATIVE_ROCKET_FUEL_SNAPSHOT_WITNESS gui=7 selected=8 sourceBefore=3 sourceAfter=2 lockedStable=true remaining=5 changedRejected=true") != 1):
         raise RuntimeError(f"Native rocket fuel admission witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
+    if output.count("NATIVE_ROCKET_SOURCE_DEBIT_ROLLBACK_PASS beforeWrite=true afterWrite=true cargoExact=true fuelExact=true") != 1:
+        raise RuntimeError(f"Native rocket source debit rollback witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_DESTINATION_PREFLIGHT_PASS actualChest=true injectedRejected=true replacedRejected=true sourceExact=true foreignExact=true") != 1:
         raise RuntimeError(f"Native rocket destination preflight witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_LAUNCH_CARGO_RESTART_PASS ") != (5 if cycle == 2 else 0):
