@@ -432,7 +432,7 @@ public final class NativeAlienProbe extends JavaPlugin {
         NamespacedKey skullKey = new NamespacedKey(this, "rocket_legacy_sentinel");
         int cycle = Integer.getInteger("galactifun.probe.cycle", 0);
         int index = 0;
-        for (String variant : List.of("insert_before", "insert_after", "source_before", "source_after", "success", "capacity", "source_replaced")) {
+        for (String variant : List.of("insert_before", "insert_after", "source_before", "source_after", "success", "capacity", "source_replaced", "source_data_after")) {
             Location location = new Location(world, 512 + 16 * index++, Math.max(world.getMinHeight() + 8, 64),
                     32 + 32 * cycle);
             location.getChunk().addPluginChunkTicket(this);
@@ -564,12 +564,13 @@ public final class NativeAlienProbe extends JavaPlugin {
                         });
             }
             Block source = rocket;
-            if (variant.equals("source_before") || variant.equals("source_after")) {
+            if (variant.equals("source_before") || variant.equals("source_after") || variant.equals("source_data_after")) {
                 source = (Block) java.lang.reflect.Proxy.newProxyInstance(Block.class.getClassLoader(), new Class<?>[] {Block.class},
                         (proxy, method, arguments) -> {
                             if (method.getName().equals("setType") && arguments[0] == Material.AIR
                                     && injected.getAndIncrement() == 0) {
                                 if (variant.endsWith("after")) method.invoke(rocket, arguments);
+                                if (variant.equals("source_data_after")) controller.removeBlock(rocket.getLocation());
                                 throw new IllegalStateException("native fixture: rocket removal failed");
                             }
                             try { return method.invoke(rocket, arguments); }

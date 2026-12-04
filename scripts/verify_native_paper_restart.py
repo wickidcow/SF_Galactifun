@@ -167,7 +167,7 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Native rocket source debit rollback witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_DESTINATION_TRANSACTION_PASS insertBefore=true insertAfter=true sourceBefore=true sourceAfter=true success=true capacity=true metadataExact=true") != 1:
         raise RuntimeError(f"Native rocket destination transaction witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
-    if output.count("NATIVE_ROCKET_DESTINATION_RESTART_PASS ") != (7 if cycle == 2 else 0):
+    if output.count("NATIVE_ROCKET_DESTINATION_RESTART_PASS ") != (8 if cycle == 2 else 0):
         raise RuntimeError(f"Native rocket destination restart witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_FOREIGN_DESTINATION_PASS laterSlotPreserved=true rollbackRefused=true") != 1:
         raise RuntimeError(f"Native foreign destination preservation failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
@@ -229,7 +229,8 @@ def main() -> None:
     print("PASS: real native Martian and Titan King spawn with expected distance-despawn flags on both boots")
     print("PASS: real Paper accepts all five data-free ASH, SOUL_FIRE_FLAME and SMOKE particle overload calls on both boots")
     print("PASS: five native launch cargo variants debit physical storage exactly, including restart and repeat take")
-    print("LIMITATION: player-driven rocket launches, event context, destination delivery, unloaded-chunk retention and Folia region safety remain untested")
+    print("PASS: bounded native destination insertion/source rollback, foreign replacements and source/destination restart state")
+    print("LIMITATION: connected-player launch/delivery, world-drop/teleport failures, hard-crash recovery, unloaded chunks and Folia remain untested")
 
 
 if __name__ == "__main__":
