@@ -8,7 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PUSH = "  push:\n    branches: [master]\n"
-CONDITION = "    if: >-\n      (github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref == 'refs/heads/master') ||\n      (github.event_name == 'push' && github.ref == 'refs/heads/master' &&\n       contains(github.event.head_commit.message, '[release-galactifun-1.0.10]'))"
+CONDITION = "    if: >-\n      (github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref == 'refs/heads/master') ||\n      (github.event_name == 'push' && github.ref == 'refs/heads/master' &&\n       contains(github.event.head_commit.message, '[release-galactifun-1.0.11]'))"
 
 
 class PolicyError(ValueError):
@@ -35,8 +35,8 @@ def verify_policy(build: str, release: str) -> None:
         raise PolicyError("Release job must require manual confirmation or exact version marker")
     for guard in (
         'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
-        "test \"$VERSION\" = '1.0.10'",
-        "git log -1 --format=%B | grep -Fq '[release-galactifun-1.0.10]'",
+        "test \"$VERSION\" = '1.0.11'",
+        "git log -1 --format=%B | grep -Fq '[release-galactifun-1.0.11]'",
         "elif ! grep -Fq 'HTTP 404'",
         'gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA"',
         'gh release create "$TAG" "$JAR" --verify-tag',
@@ -104,7 +104,7 @@ def verify_policy(build: str, release: str) -> None:
         raise PolicyError("Compatibility validation cannot delete the candidate JAR")
     if qualification.rindex("sha256sum --check --strict .ci/release-jar.sha256") < qualification.rindex("--core .ci/core-candidate.jar"):
         raise PolicyError("Final digest verification must follow the last native pairing")
-    if 'ref: 2a0296f51effc6b28f9d6eee40ae50169df6b3d5' not in qualification:
+    if 'ref: a015e3acdd792053652ec75d3ef7c9be33b24138' not in qualification:
         raise PolicyError("Release candidate core must be source-pinned")
     if 'echo "1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73  $CORE"' not in qualification:
         raise PolicyError("Official v83 release pairing must remain digest-pinned")
@@ -143,7 +143,7 @@ class ReleaseImmutabilityTest(unittest.TestCase):
 
     def test_marker_must_be_version_specific(self):
         with self.assertRaises(PolicyError):
-            verify_policy(self.build, self.release.replace(CONDITION, CONDITION.replace("[release-galactifun-1.0.10]", "[release]")))
+            verify_policy(self.build, self.release.replace(CONDITION, CONDITION.replace("[release-galactifun-1.0.11]", "[release]")))
 
     def test_downloaded_bytes_must_match(self):
         with self.assertRaises(PolicyError):
@@ -216,7 +216,7 @@ class ReleaseImmutabilityTest(unittest.TestCase):
     def test_cannot_replace_publisher_core_source_pin(self):
         with self.assertRaises(PolicyError):
             verify_policy(self.build, self.release.replace(
-                "ref: 2a0296f51effc6b28f9d6eee40ae50169df6b3d5", "ref: master"))
+                "ref: a015e3acdd792053652ec75d3ef7c9be33b24138", "ref: master"))
 
     def test_cannot_remove_v83_digest_pin(self):
         with self.assertRaises(PolicyError):
