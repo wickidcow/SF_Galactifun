@@ -159,6 +159,11 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Galactifun native physical launch cargo conservation failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if "NATIVE_ROCKET_ATTEMPT_FAIL" in output or output.count("NATIVE_ROCKET_ATTEMPT_PASS") != 1:
         raise RuntimeError(f"Galactifun rocket attempt probe failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
+    if ("NATIVE_ROCKET_FUEL_ADMISSION_FAIL" in output
+            or output.count("NATIVE_ROCKET_FUEL_ADMISSION_PASS") != 1
+            or output.count("NATIVE_ROCKET_FUEL_SNAPSHOT_WITNESS gui=7 selected=8 sourceBefore=3 sourceAfter=2 lockedStable=true") != 1):
+        raise RuntimeError(f"Native rocket fuel admission witness failed on cycle {cycle}; tail:\
+" + "".join(lines[-100:]))
     if output.count("NATIVE_LAUNCH_CARGO_RESTART_PASS ") != (5 if cycle == 2 else 0):
         raise RuntimeError(f"Galactifun cargo restart receipt mismatch on cycle {cycle}")
     print(f"Native Paper 26.3 cycle {cycle}: Galactifun enabled and stopped cleanly")
