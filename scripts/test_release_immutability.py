@@ -8,7 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PUSH = "  push:\n    branches: [master]\n"
-CONDITION = "    if: >-\n      (github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref == 'refs/heads/master') ||\n      (github.event_name == 'push' && github.ref == 'refs/heads/master' &&\n       contains(github.event.head_commit.message, '[release-galactifun-1.0.9]'))"
+CONDITION = "    if: >-\n      (github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref == 'refs/heads/master') ||\n      (github.event_name == 'push' && github.ref == 'refs/heads/master' &&\n       contains(github.event.head_commit.message, '[release-galactifun-1.0.10]'))"
 
 
 class PolicyError(ValueError):
@@ -35,8 +35,8 @@ def verify_policy(build: str, release: str) -> None:
         raise PolicyError("Release job must require manual confirmation or exact version marker")
     for guard in (
         'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
-        "test \"$VERSION\" = '1.0.9'",
-        "git log -1 --format=%B | grep -Fq '[release-galactifun-1.0.9]'",
+        "test \"$VERSION\" = '1.0.10'",
+        "git log -1 --format=%B | grep -Fq '[release-galactifun-1.0.10]'",
         "elif ! grep -Fq 'HTTP 404'",
         'gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA"',
         'gh release create "$TAG" "$JAR" --verify-tag',
@@ -90,6 +90,25 @@ def verify_policy(build: str, release: str) -> None:
     if release.count("sha256sum --check --strict .ci/release-jar.sha256") != 2:
         raise PolicyError("Release JAR must remain byte-identical after restart")
 
+    # Require both newer runtime pairings in the publisher, not just in PR CI.
+    publish = release.index("      - name: Publish a new release only")
+    qualification = release[:publish]
+    for core in (".ci/Slimefun-Legacy4.1.83.jar", ".ci/core-candidate.jar"):
+        if f'--core {core}' not in qualification:
+            raise PolicyError("Missing native release pairing: " + core)
+        if f'-PslimefunCoreJar={core}' not in qualification:
+            raise PolicyError("Missing release compile pairing: " + core)
+    if qualification.count('--plugin "build/libs/${OUTPUT_NAME}"') != 3:
+        raise PolicyError("All three native lanes must exercise the exact release JAR")
+    if "run: ./gradlew clean compileJava test" in qualification:
+        raise PolicyError("Compatibility validation cannot delete the candidate JAR")
+    if qualification.rindex("sha256sum --check --strict .ci/release-jar.sha256") < qualification.rindex("--core .ci/core-candidate.jar"):
+        raise PolicyError("Final digest verification must follow the last native pairing")
+    if 'ref: 2a0296f51effc6b28f9d6eee40ae50169df6b3d5' not in qualification:
+        raise PolicyError("Release candidate core must be source-pinned")
+    if 'echo "1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73  $CORE"' not in qualification:
+        raise PolicyError("Official v83 release pairing must remain digest-pinned")
+
 
 class ReleaseImmutabilityTest(unittest.TestCase):
     @classmethod
@@ -124,7 +143,7 @@ class ReleaseImmutabilityTest(unittest.TestCase):
 
     def test_marker_must_be_version_specific(self):
         with self.assertRaises(PolicyError):
-            verify_policy(self.build, self.release.replace(CONDITION, CONDITION.replace("[release-galactifun-1.0.9]", "[release]")))
+            verify_policy(self.build, self.release.replace(CONDITION, CONDITION.replace("[release-galactifun-1.0.10]", "[release]")))
 
     def test_downloaded_bytes_must_match(self):
         with self.assertRaises(PolicyError):
@@ -188,6 +207,21 @@ class ReleaseImmutabilityTest(unittest.TestCase):
         with self.assertRaises(PolicyError):
             verify_policy(self.build.replace("actions/upload-artifact@v7", "actions/download-artifact@v7"), self.release)
 
+
+    def test_cannot_omit_newer_native_pairings(self):
+        for core in (".ci/Slimefun-Legacy4.1.83.jar", ".ci/core-candidate.jar"):
+            with self.subTest(core=core), self.assertRaises(PolicyError):
+                verify_policy(self.build, self.release.replace(f"--core {core}", "--core other.jar"))
+
+    def test_cannot_replace_publisher_core_source_pin(self):
+        with self.assertRaises(PolicyError):
+            verify_policy(self.build, self.release.replace(
+                "ref: 2a0296f51effc6b28f9d6eee40ae50169df6b3d5", "ref: master"))
+
+    def test_cannot_remove_v83_digest_pin(self):
+        with self.assertRaises(PolicyError):
+            verify_policy(self.build, self.release.replace(
+                "1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73", "0"))
 
 if __name__ == "__main__":
     unittest.main()
