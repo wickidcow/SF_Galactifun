@@ -59,6 +59,9 @@ public final class NativeAlienProbe extends JavaPlugin {
             stage = "NATIVE_ROCKET_ATTEMPT";
             verifyRocketAttempt(galactifun, world);
             getLogger().info("NATIVE_ROCKET_ATTEMPT_PASS");
+            stage = "NATIVE_ROCKET_FUEL_ADMISSION";
+            verifyRocketFuelAdmission(galactifun, world);
+            getLogger().info("NATIVE_ROCKET_FUEL_ADMISSION_PASS");
         } catch (Throwable failure) {
             getLogger().log(Level.SEVERE, stage + "_FAIL", failure);
         }
@@ -124,6 +127,103 @@ public final class NativeAlienProbe extends JavaPlugin {
                 || !"7".equals(data.getData("fuel"))) {
             throw new AssertionError("Exact attempt did not release cleanly without touching fuel");
         }
+    }
+
+    /**
+     * Characterize a real pad ticker admission between a GUI tank read and reservation.
+     * No fake player, no destination delivery or claim that a full launch was reproduced.
+     */
+    private void verifyRocketFuelAdmission(Plugin galactifun, World world) throws Exception {
+        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+        var padItem = SlimefunItem.getById("LAUNCH_PAD_CORE");
+        var rocketItem = SlimefunItem.getById("ION_ROCKET");
+        var fuelItem = SlimefunItem.getById("ATMOSPHERIC_GAS_ARGON");
+        if (padItem == null || rocketItem == null || fuelItem == null) {
+            throw new AssertionError("Native pad, rocket or argon registration missing");
+        }
+        int cycle = Integer.getInteger("galactifun.probe.cycle", 0);
+        Location location = new Location(world, 224, Math.max(world.getMinHeight() + 8, 64), 32 + cycle * 32);
+        var chunk = location.getChunk();
+        chunk.addPluginChunkTicket(this);
+        controller.getChunkData(chunk);
+        Block pad = location.getBlock();
+        Block rocket = pad.getRelative(BlockFace.UP);
+        pad.setType(padItem.getItem().getType(), false);
+        rocket.setType(rocketItem.getItem().getType(), false);
+        var padData = controller.createBlock(pad.getLocation(), padItem.getId());
+        var rocketData = controller.createBlock(rocket.getLocation(), rocketItem.getId());
+        var menu = padData.getBlockMenu();
+        if (!padData.isDataLoaded() || !rocketData.isDataLoaded() || menu == null) {
+            throw new AssertionError("Native fuel fixture data not loaded");
+        }
+        rocketData.setData("fuel", "7");
+        rocketData.setData("fuelType", fuelItem.getId());
+        rocketData.setData("isLaunching", "false");
+        rocketData.setData("launchState", "READY");
+        ItemStack source = fuelItem.getItem().clone();
+        source.setAmount(3);
+        menu.replaceExistingItem(49, source.clone());
+        int guiFuel = Integer.parseInt(rocketData.getData("fuel"));
+        var tick = padItem.getClass().getDeclaredMethod("tick", Block.class,
+                me.mrCookieSlime.Slimefun.api.inventory.BlockMenu.class);
+        tick.setAccessible(true);
+        tick.invoke(padItem, pad, menu);
+        ItemStack expectedRemainder = source.clone();
+        expectedRemainder.setAmount(2);
+        int selectedFuel = Integer.parseInt(rocketData.getData("fuel"));
+        if (guiFuel != 7 || selectedFuel != 8 || !fuelItem.getId().equals(rocketData.getData("fuelType"))
+                || !exact(expectedRemainder, menu.getItemInSlot(49))) {
+            throw new AssertionError("Real pad ticker did not conserve the admitted fuel");
+        }
+        // The GUI read is deliberately stale; the real reservation planner must use the live tank.
+        Class<?> registry = galactifun.getClass().getClassLoader()
+                .loadClass("io.github.addoncommunity.galactifun.core.managers.RocketLaunchRegistry");
+        Class<?> reservation = galactifun.getClass().getClassLoader()
+                .loadClass(registry.getName() + "$Reservation");
+        String key = world.getUID() + ":" + rocket.getX() + ":" + rocket.getY() + ":" + rocket.getZ();
+        var reserve = registry.getMethod("reserveAttempt", String.class, java.util.UUID.class);
+        var release = registry.getMethod("releaseAttempt", String.class, reservation);
+        Object attempt = ((java.util.Optional<?>) reserve.invoke(null, key, java.util.UUID.randomUUID())).orElseThrow();
+        try {
+            tick.invoke(padItem, pad, menu);
+            if (!"8".equals(rocketData.getData("fuel")) || !exact(expectedRemainder, menu.getItemInSlot(49))) {
+                throw new AssertionError("Locked pad ticker admitted or removed fuel");
+            }
+            Class<?> rocketClass = galactifun.getClass().getClassLoader()
+                    .loadClass("io.github.addoncommunity.galactifun.api.items.Rocket");
+            var planner = rocketClass.getDeclaredMethod("readReservedFuel", Block.class, reservation, double.class);
+            planner.setAccessible(true);
+            double unit = (double) rocketClass.getMethod("maxDistanceFor", int.class, String.class)
+                    .invoke(rocketItem, 1, fuelItem.getId());
+            Object plan = ((java.util.Optional<?>) planner.invoke(rocketItem, rocket, attempt, unit * 2.5)).orElseThrow();
+            var remaining = plan.getClass().getDeclaredMethod("remaining");
+            remaining.setAccessible(true);
+            var matches = rocketClass.getDeclaredMethod("matchesReservedFuel", Block.class, reservation, plan.getClass());
+            matches.setAccessible(true);
+            if (!Integer.valueOf(5).equals(remaining.invoke(plan))
+                    || !Boolean.TRUE.equals(matches.invoke(rocketItem, rocket, attempt, plan))) {
+                throw new AssertionError("Production planner lost the fuel admitted after the GUI read");
+            }
+            if (!((java.util.Optional<?>) planner.invoke(rocketItem, rocket, attempt, unit * 8.5)).isEmpty()) {
+                throw new AssertionError("Production planner accepted a destination beyond live fuel range");
+            }
+            rocketData.setData("fuel", "9");
+            try {
+                if (!Boolean.FALSE.equals(matches.invoke(rocketItem, rocket, attempt, plan))) {
+                    throw new AssertionError("Production launch guard accepted a changed tank");
+                }
+            } finally {
+                rocketData.setData("fuel", "8");
+            }
+            if (!exact(expectedRemainder, menu.getItemInSlot(49))) {
+                throw new AssertionError("Fuel planning mutated physical source stack");
+            }
+        } finally {
+            if (!Boolean.TRUE.equals(release.invoke(null, key, attempt))) {
+                throw new AssertionError("Fixture reservation did not release");
+            }
+        }
+        getLogger().info("NATIVE_ROCKET_FUEL_SNAPSHOT_WITNESS gui=7 selected=8 sourceBefore=3 sourceAfter=2 lockedStable=true remaining=5 changedRejected=true");
     }
 
     /** Native physical launch cargo, not a connected-player launch or destination delivery test. */
