@@ -501,9 +501,14 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         container.getOrDefault(CARGO_KEY, PersistentType.ITEM_STACK_LIST, new ArrayList<>())
                 .forEach(stack -> delivery.add(stack.clone()));
 
-        // New launch pads keep cargo visible like a chest. Only move those items out of the pad once
-        // launch has passed all validation and is actually completing.
-        delivery.addAll(LaunchPadCore.takeVisibleCargoForLaunch(rocket));
+        // Resolve the actual placed chest inventory before any destructive source mutation.
+        // This is a preflight, not an atomic cross-world transfer or a crash recovery journal.
+        Inventory inv = resolveLandingInventory(destBlock).orElse(null);
+        if (inv == null) {
+            Messages.red(p, "Launch aborted safely because the landing inventory is unavailable.");
+            releaseLaunch(rocket, attempt);
+            return;
+        }
 
         ItemStack rocketVisual = new ItemStack(skull.getType());
         if (skull.getProfile() != null) {
@@ -513,14 +518,16 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         Location sourceLocation = rocket.getLocation();
         World playerWorld = sourceLocation.getWorld();
 
-        // Remove the source before delivering its contents. If anything after this point cannot enter
-        // the chest, leftovers are dropped at the destination instead of leaving a duplicate source.
+        // New launch pads keep cargo visible like a chest. Debit only after destination preflight
+        // and all non-mutating payload/visual preparation have succeeded.
+        delivery.addAll(LaunchPadCore.takeVisibleCargoForLaunch(rocket));
+
+        // Remove the source before delivering its contents. Ordinary capacity leftovers are dropped
+        // at the destination. Failures after this debit still require a durable recovery design.
         rocket.setType(Material.AIR);
         SFStorage.remove(rocket);
         RocketLaunchRegistry.releaseAttempt(key, attempt);
 
-        Chest chest = (Chest) PaperLib.getBlockState(destBlock, false).getState();
-        Inventory inv = chest.getBlockInventory();
         for (ItemStack stack : delivery) {
             Map<Integer, ItemStack> leftovers = inv.addItem(stack);
             leftovers.values().forEach(leftover ->
@@ -575,6 +582,23 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
                     }
                 }
             }.runTaskTimer(Galactifun.instance(), 0, 8);
+        }
+    }
+
+    private static Optional<Inventory> resolveLandingInventory(Block destination) {
+        try {
+            if (destination.getType() != Material.CHEST) return Optional.empty();
+            BlockState state = PaperLib.getBlockState(destination, false).getState();
+            if (!(state instanceof Chest chest) || !chest.isPlaced()) return Optional.empty();
+            Inventory inventory = chest.getBlockInventory();
+            if (inventory == null || inventory.getSize() <= 0 || inventory.getStorageContents().length == 0) {
+                return Optional.empty();
+            }
+            return Optional.of(inventory);
+        } catch (RuntimeException exception) {
+            Galactifun.instance().getLogger().log(java.util.logging.Level.WARNING,
+                    "Rocket landing inventory could not be resolved before source debit", exception);
+            return Optional.empty();
         }
     }
 

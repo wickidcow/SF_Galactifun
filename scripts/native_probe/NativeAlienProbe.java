@@ -218,6 +218,50 @@ public final class NativeAlienProbe extends JavaPlugin {
             if (!exact(expectedRemainder, menu.getItemInSlot(49))) {
                 throw new AssertionError("Fuel planning mutated physical source stack");
             }
+
+            // Exercise the production landing-inventory resolver on an actual placed chest,
+            // a replaced destination and a fault-injected native block-state lookup.
+            // This is not a connected-player finishLaunch invocation.
+            ItemStack cargo = new ItemStack(Material.DIAMOND, 13);
+            cargo.editMeta(meta -> meta.getPersistentDataContainer().set(
+                    new NamespacedKey(this, "preflight_cargo"), PersistentDataType.LONG, 9007199254741111L));
+            menu.replaceExistingItem(0, cargo.clone());
+            Block landing = pad.getRelative(BlockFace.EAST, 4);
+            landing.setType(Material.CHEST, false);
+            var landingInventory = ((org.bukkit.block.Chest) landing.getState()).getBlockInventory();
+            ItemStack foreign = new ItemStack(Material.EMERALD, 11);
+            landingInventory.setItem(3, foreign.clone());
+            var resolve = rocketClass.getDeclaredMethod("resolveLandingInventory", Block.class);
+            resolve.setAccessible(true);
+            var resolved = (java.util.Optional<?>) resolve.invoke(null, landing);
+            if (resolved.isEmpty() || !exact(foreign,
+                    ((org.bukkit.inventory.Inventory) resolved.orElseThrow()).getItem(3))) {
+                throw new AssertionError("Preflight did not resolve actual placed landing inventory");
+            }
+            AtomicInteger injected = new AtomicInteger();
+            Block failing = (Block) java.lang.reflect.Proxy.newProxyInstance(
+                    Block.class.getClassLoader(), new Class<?>[] {Block.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("getState")) {
+                            injected.incrementAndGet();
+                            throw new IllegalStateException("native fixture: landing state unavailable");
+                        }
+                        return method.invoke(landing, args);
+                    });
+            if (!((java.util.Optional<?>) resolve.invoke(null, failing)).isEmpty() || injected.get() != 1
+                    || !exact(foreign, landingInventory.getItem(3))) {
+                throw new AssertionError("Preflight did not fail closed on injected lookup error");
+            }
+            // Remove only the disposable fixture's own sentinel before replacing its chest.
+            landingInventory.clear(3);
+            landing.setType(Material.STONE, false);
+            if (!((java.util.Optional<?>) resolve.invoke(null, landing)).isEmpty()
+                    || !exact(cargo, menu.getItemInSlot(0))
+                    || !exact(expectedRemainder, menu.getItemInSlot(49))
+                    || !"8".equals(rocketData.getData("fuel"))
+                    || rocket.getType() != rocketItem.getItem().getType()) {
+                throw new AssertionError("Landing preflight changed source cargo/fuel/rocket or accepted replacement");
+            }
+            getLogger().info("NATIVE_ROCKET_DESTINATION_PREFLIGHT_PASS actualChest=true injectedRejected=true replacedRejected=true sourceExact=true foreignExact=true");
         } finally {
             if (!Boolean.TRUE.equals(release.invoke(null, key, attempt))) {
                 throw new AssertionError("Fixture reservation did not release");
