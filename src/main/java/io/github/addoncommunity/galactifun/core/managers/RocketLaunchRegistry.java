@@ -4,6 +4,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.annotation.Nonnull;
 
@@ -29,7 +30,42 @@ public final class RocketLaunchRegistry {
     }
 
     public static boolean reserve(@Nonnull String rocketKey, @Nonnull UUID owner) {
-        return RESERVATIONS.putIfAbsent(rocketKey, new Reservation(owner, State.RESERVED)) == null;
+        return reserveAttempt(rocketKey, owner).isPresent();
+    }
+
+    /**
+     * Returns an opaque, process-local attempt identity. Callbacks must carry the exact
+     * returned object rather than reconstructing it from owner and state.
+     */
+    @Nonnull
+    public static Optional<Reservation> reserveAttempt(@Nonnull String rocketKey, @Nonnull UUID owner) {
+        Reservation attempt = new Reservation(owner, State.RESERVED);
+        return RESERVATIONS.putIfAbsent(rocketKey, attempt) == null ? Optional.of(attempt) : Optional.empty();
+    }
+
+    public static boolean isCurrentAttempt(@Nonnull String rocketKey, @Nonnull Reservation attempt) {
+        return RESERVATIONS.get(rocketKey) == attempt;
+    }
+
+    /** Advances the exact reserved attempt once, returning its new launching identity. */
+    @Nonnull
+    public static Optional<Reservation> advanceAttempt(@Nonnull String rocketKey, @Nonnull Reservation attempt) {
+        if (attempt.state() != State.RESERVED) return Optional.empty();
+        Reservation launching = new Reservation(attempt.owner(), State.LAUNCHING);
+        Reservation current = RESERVATIONS.computeIfPresent(rocketKey, (key, existing) ->
+                existing == attempt ? launching : existing);
+        return current == launching ? Optional.of(launching) : Optional.empty();
+    }
+
+    /** Releases only the exact current attempt; equal owner/state from an older attempt is insufficient. */
+    public static boolean releaseAttempt(@Nonnull String rocketKey, @Nonnull Reservation attempt) {
+        AtomicBoolean released = new AtomicBoolean();
+        RESERVATIONS.computeIfPresent(rocketKey, (key, existing) -> {
+            if (existing != attempt) return existing;
+            released.set(true);
+            return null;
+        });
+        return released.get();
     }
 
     public static boolean markLaunching(@Nonnull String rocketKey, @Nonnull UUID owner) {

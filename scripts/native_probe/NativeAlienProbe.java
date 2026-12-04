@@ -56,11 +56,43 @@ public final class NativeAlienProbe extends JavaPlugin {
             stage = "NATIVE_LAUNCH_CARGO_CONSERVATION";
             verifyLaunchCargo(galactifun, world);
             getLogger().info("NATIVE_LAUNCH_CARGO_CONSERVATION_PASS");
+            stage = "NATIVE_ROCKET_ATTEMPT";
+            verifyRocketAttempt(galactifun);
+            getLogger().info("NATIVE_ROCKET_ATTEMPT_PASS");
         } catch (Throwable failure) {
             getLogger().log(Level.SEVERE, stage + "_FAIL", failure);
         }
     }
 
+
+    /** Exercise the actual loaded addon registry without claiming connected-player gameplay. */
+    private void verifyRocketAttempt(Plugin galactifun) throws Exception {
+        Class<?> registry = galactifun.getClass().getClassLoader()
+                .loadClass("io.github.addoncommunity.galactifun.core.managers.RocketLaunchRegistry");
+        Class<?> reservation = galactifun.getClass().getClassLoader()
+                .loadClass(registry.getName() + "$Reservation");
+        var reserve = registry.getMethod("reserveAttempt", String.class, java.util.UUID.class);
+        var release = registry.getMethod("releaseAttempt", String.class, reservation);
+        var advance = registry.getMethod("advanceAttempt", String.class, reservation);
+        var current = registry.getMethod("isCurrentAttempt", String.class, reservation);
+        String key = "native-rocket-attempt:" + java.util.UUID.randomUUID();
+        java.util.UUID owner = java.util.UUID.randomUUID();
+        Object old = ((java.util.Optional<?>) reserve.invoke(null, key, owner)).orElseThrow();
+        if (!Boolean.TRUE.equals(release.invoke(null, key, old))) throw new AssertionError("Initial release failed");
+        Object next = ((java.util.Optional<?>) reserve.invoke(null, key, owner)).orElseThrow();
+        if (Boolean.TRUE.equals(release.invoke(null, key, old))
+                || ((java.util.Optional<?>) advance.invoke(null, key, old)).isPresent()
+                || !Boolean.TRUE.equals(current.invoke(null, key, next))) {
+            throw new AssertionError("Stale same-player callback changed new reservation");
+        }
+        Object launching = ((java.util.Optional<?>) advance.invoke(null, key, next)).orElseThrow();
+        if (Boolean.TRUE.equals(release.invoke(null, key, next))
+                || ((java.util.Optional<?>) advance.invoke(null, key, next)).isPresent()
+                || !Boolean.TRUE.equals(current.invoke(null, key, launching))
+                || !Boolean.TRUE.equals(release.invoke(null, key, launching))) {
+            throw new AssertionError("Stale timeout changed active launch");
+        }
+    }
 
     /** Native physical launch cargo, not a connected-player launch or destination delivery test. */
     private void verifyLaunchCargo(Plugin galactifun, World world) throws Exception {
