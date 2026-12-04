@@ -113,12 +113,15 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
     )
     lines: list[str] = []
     ready = threading.Event()
+    probe_finished = threading.Event()
     def read_log() -> None:
         assert process.stdout is not None
         for line in process.stdout:
             lines.append(line)
             if "Done (" in line and "For help" in line:
                 ready.set()
+            if "NATIVE_PROBE_COMPLETE" in line or "NATIVE_RESTART_MENU_READINESS_FAIL" in line:
+                probe_finished.set()
     log_reader = threading.Thread(target=read_log, daemon=True)
     log_reader.start()
     deadline = time.monotonic() + 180
@@ -129,7 +132,7 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
             if ready.is_set() and ready_at is None:
                 ready_at = time.monotonic()
             # Permit next-tick startup verification and async post-startup hooks.
-            if ready_at is not None and time.monotonic() - ready_at >= 5 and not stop_sent:
+            if ready_at is not None and time.monotonic() - ready_at >= 5 and probe_finished.is_set() and not stop_sent:
                 assert process.stdin is not None
                 process.stdin.write("stop\n")
                 process.stdin.flush()
@@ -151,6 +154,11 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Galactifun did not finish enabling on cycle {cycle}; tail:\n" + "".join(lines[-65:]))
     if "Error occurred while enabling Galactifun" in output:
         raise RuntimeError(f"Galactifun threw during enable on cycle {cycle}")
+    if "NATIVE_RESTART_MENU_READINESS_FAIL" in output:
+        raise RuntimeError(f"Native restart menus were not ready on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
+    if cycle == 2 and (output.count("NATIVE_RESTART_MENU_WINDOW dataLoaded=true menuPresent=false") != 1
+                      or output.count("NATIVE_RESTART_MENUS_READY pads=13 controlledWindowObserved=true fuel=LAVA_BUCKET:1:") != 1):
+        raise RuntimeError("Native loaded-flag/menu-publication window was not characterized")
     if "NATIVE_ALIEN_POLICY_FAIL" in output or "NATIVE_ALIEN_POLICY_PASS" not in output:
         raise RuntimeError(f"Real native Martian/Titan King distance policy failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
     if output.count("NATIVE_PARTICLE_OVERLOADS_PASS") != 1:
@@ -198,6 +206,8 @@ def main() -> None:
         "core_sha256": hashlib.sha256(core.read_bytes()).hexdigest(),
         "plugin_sha256": hashlib.sha256(plugin.read_bytes()).hexdigest(),
         "addon_checkout": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        "native_probe_sha256": hashlib.sha256(Path("scripts/native_probe/NativeAlienProbe.java").read_bytes()).hexdigest(),
+        "native_runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     }
     (evidence / "inputs.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="galactifun-paper263-native-") as folder:
@@ -222,9 +232,20 @@ def main() -> None:
         original = STARGATES_FIXTURE.encode("utf-8")
         data.write_bytes(original)
         for cycle in (1, 2):
-            run_server(workdir, server_jar, evidence, cycle)
-            if data.read_bytes() != original:
-                raise AssertionError(f"Existing stargates.yml bytes changed on cycle {cycle}")
+            try:
+                run_server(workdir, server_jar, evidence, cycle)
+                if data.read_bytes() != original:
+                    raise AssertionError(f"Existing stargates.yml bytes changed on cycle {cycle}")
+            except BaseException:
+                # The server has stopped before these synthetic fixture files are copied.
+                # Keep the failed database and worlds; logs alone cannot distinguish a
+                # menu still loading from persisted item loss after temporary cleanup.
+                failure_data = evidence / f"failed-cycle-{cycle}-data"
+                shutil.copytree(workdir, failure_data,
+                                ignore=shutil.ignore_patterns("*.jar", "libraries", "versions", "cache"))
+                raise
+            if cycle == 1:
+                shutil.copytree(workdir / "data-storage", evidence / "cycle-1-data-storage")
     print("PASS: native Paper 26.3 enabled Galactifun twice; original stargates.yml remains byte-exact")
     print("PASS: real native Martian and Titan King spawn with expected distance-despawn flags on both boots")
     print("PASS: real Paper accepts all five data-free ASH, SOUL_FIRE_FLAME and SMOKE particle overload calls on both boots")
