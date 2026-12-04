@@ -31,9 +31,117 @@ import org.bukkit.plugin.java.JavaPlugin;
 /** Runs only in disposable Paper integration testing. Never ship in the addon JAR. */
 public final class NativeAlienProbe extends JavaPlugin {
 
+    private static final String READINESS_ID = "TEST_GALACTIFUN_MENU_READINESS";
+    private final java.util.concurrent.CountDownLatch releaseMenuConstruction = new java.util.concurrent.CountDownLatch(1);
+    private volatile boolean menuConstructionEntered;
+    private boolean menuWindowObserved;
+    private final List<com.xzavier0722.mc.plugin.slimefun4.storage.controller.SlimefunBlockData> restartPads = new java.util.ArrayList<>();
+    private com.xzavier0722.mc.plugin.slimefun4.storage.controller.SlimefunBlockData readinessData;
+
     @Override
     public void onEnable() {
-        Bukkit.getScheduler().runTaskLater(this, this::verify, 40L);
+        // Only this disposable fixture uses the delayed preset. No addon preset is replaced.
+        var fixture = new SlimefunItem(
+                new ItemGroup(new NamespacedKey(this, "menu_readiness"), new ItemStack(Material.BOOK)),
+                new SlimefunItemStack(READINESS_ID, Material.DISPENSER, "Native menu readiness"),
+                RecipeType.ENHANCED_CRAFTING_TABLE, new ItemStack[9]);
+        Slimefun.getRegistry().getSlimefunItemIds().put(READINESS_ID, fixture);
+        new me.mrCookieSlime.Slimefun.api.inventory.BlockMenuPreset(READINESS_ID, "Native menu readiness") {
+            @Override public void init() { setSize(54); }
+            @Override public boolean canOpen(Block block, org.bukkit.entity.Player player) { return false; }
+            @Override public int[] getSlotsAccessedByItemTransport(
+                    me.mrCookieSlime.Slimefun.api.item_transport.ItemTransportFlow flow) { return new int[0]; }
+            @Override public void newInstance(me.mrCookieSlime.Slimefun.api.inventory.BlockMenu menu, Location location) {
+                if (Integer.getInteger("galactifun.probe.cycle", 0) != 2) return;
+                if (Bukkit.isPrimaryThread()) throw new AssertionError("Readiness control must load asynchronously");
+                menuConstructionEntered = true;
+                try {
+                    if (!releaseMenuConstruction.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                        throw new AssertionError("Readiness control was not released within its bound");
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Readiness control interrupted", failure);
+                }
+            }
+        };
+        Bukkit.getScheduler().runTaskLater(this, this::prepareRestartMenus, 40L);
+    }
+
+    private void prepareRestartMenus() {
+        try {
+            World world = Bukkit.getWorlds().get(0);
+            var controller = Slimefun.getDatabaseManager().getBlockDataController();
+            int y = Math.max(world.getMinHeight() + 8, 64);
+            Location control = new Location(world, 1024, y, 32);
+            control.getChunk().addPluginChunkTicket(this);
+            controller.getChunkData(control.getChunk());
+            if (Integer.getInteger("galactifun.probe.cycle", 0) == 1) {
+                control.getBlock().setType(Material.DISPENSER, false);
+                var data = controller.createBlock(control, READINESS_ID);
+                data.getBlockMenu().replaceExistingItem(49, new ItemStack(Material.LAVA_BUCKET));
+                getLogger().info("NATIVE_RESTART_MENU_CONTROL_SEEDED");
+                verify();
+                return;
+            }
+            readinessData = controller.getBlockData(control);
+            if (readinessData == null || !READINESS_ID.equals(readinessData.getSfId()))
+                throw new AssertionError("Saved readiness control is missing");
+            controller.loadBlockDataAsync(readinessData, null);
+            for (int i = 0; i < 13; i++) {
+                Location location = i < 5 ? new Location(world, 32 + 16 * i, y, 32)
+                        : new Location(world, 512 + 16 * (i - 5), y, 64);
+                location.getChunk().addPluginChunkTicket(this);
+                controller.getChunkData(location.getChunk());
+                var data = controller.getBlockData(location);
+                if (data == null || !"LAUNCH_PAD_CORE".equals(data.getSfId()))
+                    throw new AssertionError("Saved restart pad is missing: " + location);
+                restartPads.add(data);
+                controller.loadBlockDataAsync(data, null);
+            }
+            awaitRestartMenus(0);
+        } catch (Throwable failure) {
+            failRestartMenus(failure);
+        }
+    }
+
+    private void awaitRestartMenus(int ticks) {
+        try {
+            if (menuConstructionEntered && !menuWindowObserved) {
+                if (!readinessData.isDataLoaded() || readinessData.getBlockMenu() != null)
+                    throw new AssertionError("Native loader readiness window was not reproduced");
+                menuWindowObserved = true;
+                getLogger().info("NATIVE_RESTART_MENU_WINDOW dataLoaded=true menuPresent=false");
+                releaseMenuConstruction.countDown();
+            }
+            boolean ready = menuWindowObserved && readinessData.isDataLoaded() && readinessData.getBlockMenu() != null
+                    && restartPads.stream().allMatch(data -> data.isDataLoaded() && data.getBlockMenu() != null);
+            if (!ready) {
+                if (ticks >= 100) throw new AssertionError("Restart menus unavailable after 100 ticks"
+                        + " controlEntered=" + menuConstructionEntered + " controlLoaded=" + readinessData.isDataLoaded()
+                        + " controlMenu=" + (readinessData.getBlockMenu() != null)
+                        + " pendingPads=" + restartPads.stream().filter(data -> !data.isDataLoaded() || data.getBlockMenu() == null)
+                                .map(data -> data.getLocation() + ":loaded=" + data.isDataLoaded()).toList());
+                Bukkit.getScheduler().runTaskLater(this, () -> awaitRestartMenus(ticks + 1), 1L);
+                return;
+            }
+            ItemStack fuel = readinessData.getBlockMenu().getItemInSlot(49);
+            if (!exact(new ItemStack(Material.LAVA_BUCKET), fuel))
+                throw new AssertionError("Readiness control restored different fuel: " + itemReceipt(fuel));
+            getLogger().info("NATIVE_RESTART_MENUS_READY pads=13 controlledWindowObserved=true fuel=" + itemReceipt(fuel));
+            verify();
+        } catch (Throwable failure) {
+            failRestartMenus(failure);
+        }
+    }
+
+    private void failRestartMenus(Throwable failure) {
+        releaseMenuConstruction.countDown();
+        getLogger().log(Level.SEVERE, "NATIVE_RESTART_MENU_READINESS_FAIL", failure);
+    }
+
+    @Override
+    public void onDisable() {
+        releaseMenuConstruction.countDown();
     }
 
     private void verify() {
@@ -67,6 +175,8 @@ public final class NativeAlienProbe extends JavaPlugin {
             getLogger().info("NATIVE_ROCKET_DESTINATION_TRANSACTION_PASS insertBefore=true insertAfter=true sourceBefore=true sourceAfter=true success=true capacity=true metadataExact=true");
         } catch (Throwable failure) {
             getLogger().log(Level.SEVERE, stage + "_FAIL", failure);
+        } finally {
+            getLogger().info("NATIVE_PROBE_COMPLETE");
         }
     }
 
@@ -473,8 +583,20 @@ public final class NativeAlienProbe extends JavaPlugin {
                 if (oldRocketData != null && !oldRocketData.isDataLoaded()) controller.loadBlockData(oldRocketData);
                 var oldChest = (org.bukkit.block.Chest) oldLocation.getBlock().getRelative(BlockFace.SOUTH, 3).getState();
                 var oldDestination = oldChest.getBlockInventory();
-                if (oldMenu == null || !exact(physicalFuel, oldMenu.getItemInSlot(49))) {
-                    throw new AssertionError("Physical fuel changed across transfer restart: " + variant);
+                if (oldMenu == null) {
+                    throw new AssertionError("Restart pad menu absent: " + variant
+                            + " dataLoaded=" + oldPad.isDataLoaded()
+                            + " menuPresentNow=" + (oldPad.getBlockMenu() != null));
+                }
+                ItemStack restoredFuel = oldMenu.getItemInSlot(49);
+                getLogger().info("NATIVE_ROCKET_DESTINATION_RESTART_OBSERVED " + variant
+                        + " dataLoaded=" + oldPad.isDataLoaded()
+                        + " menuPresent=true"
+                        + " fuel=" + itemReceipt(restoredFuel));
+                if (!exact(physicalFuel, restoredFuel)) {
+                    throw new AssertionError("Physical fuel bytes changed across transfer restart: " + variant
+                            + " expected=" + itemReceipt(physicalFuel)
+                            + " actual=" + itemReceipt(restoredFuel));
                 }
                 if (variant.equals("source_replaced")) {
                     if (!exact(first, oldMenu.getItemInSlot(0)) || !exact(second, oldMenu.getItemInSlot(35))
@@ -674,6 +796,13 @@ public final class NativeAlienProbe extends JavaPlugin {
             if (empty(expected[slot]) ? !empty(actual[slot]) : !exact(expected[slot], actual[slot])) return false;
         }
         return true;
+    }
+
+    private static String itemReceipt(ItemStack item) throws Exception {
+        if (item == null) return "null";
+        return item.getType() + ":" + item.getAmount() + ":"
+                + java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(item.serializeAsBytes()));
     }
 
     private static boolean empty(ItemStack item) {
