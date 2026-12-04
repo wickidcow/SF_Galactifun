@@ -206,6 +206,72 @@ public final class LaunchPadCore extends TickingMenuBlock {
         return debitVisibleCargo(menu::getItemInSlot, (slot, item) -> menu.replaceExistingItem(slot, item));
     }
 
+    /** Captures the exact physical slots for a synchronous launch that may need to roll back. */
+    @Nonnull
+    public static CargoSnapshot snapshotVisibleCargo(@Nonnull Block rocketBlock) {
+        Block pad = rocketBlock.getRelative(BlockFace.DOWN);
+        BlockMenu menu = SFStorage.isItem(pad, BaseItems.LAUNCH_PAD_CORE.getItemId()) ? SFStorage.menu(pad) : null;
+        return new CargoSnapshot(pad, menu);
+    }
+
+    public static final class CargoSnapshot {
+        private final Block pad;
+        private final BlockMenu menu;
+        private final Map<Integer, ItemStack> before = new LinkedHashMap<>();
+        private boolean debitAttempted;
+
+        private CargoSnapshot(Block pad, BlockMenu menu) {
+            this.pad = pad;
+            this.menu = menu;
+            if (menu != null) {
+                for (int slot : CARGO_SLOTS) {
+                    ItemStack item = menu.getItemInSlot(slot);
+                    before.put(slot, emptyCargo(item) ? null : item.clone());
+                }
+            }
+        }
+
+        @Nonnull
+        public List<ItemStack> items() {
+            return before.values().stream().filter(Objects::nonNull).map(ItemStack::clone).toList();
+        }
+
+        public void debit() {
+            if (debitAttempted) throw new IllegalStateException("Cargo snapshot was already debited");
+            if (menu == null) return;
+            if (SFStorage.menu(pad) != menu) throw new IllegalStateException("Launch pad menu changed");
+            for (var entry : before.entrySet()) {
+                if (!sameCargo(entry.getValue(), menu.getItemInSlot(entry.getKey()))) {
+                    throw new IllegalStateException("Cargo changed after launch preparation");
+                }
+            }
+            debitAttempted = true;
+            debitVisibleCargo(menu::getItemInSlot, (slot, item) -> menu.replaceExistingItem(slot, item));
+        }
+
+        /** Never overwrite a foreign stack or a replacement pad/menu. */
+        public boolean restore() {
+            if (!debitAttempted || menu == null) return true;
+            if (SFStorage.menu(pad) != menu) return false;
+            boolean restored = true;
+            for (var entry : before.entrySet()) {
+                try {
+                    ItemStack current = menu.getItemInSlot(entry.getKey());
+                    if (sameCargo(entry.getValue(), current)) continue;
+                    if (!emptyCargo(current) || entry.getValue() == null) {
+                        restored = false;
+                        continue;
+                    }
+                    menu.replaceExistingItem(entry.getKey(), entry.getValue().clone());
+                    if (!sameCargo(entry.getValue(), menu.getItemInSlot(entry.getKey()))) restored = false;
+                } catch (RuntimeException failure) {
+                    restored = false;
+                }
+            }
+            return restored;
+        }
+    }
+
     /** Reports whether a failed physical debit was fully restored. */
     public static final class CargoDebitException extends IllegalStateException {
         private final boolean rollbackComplete;

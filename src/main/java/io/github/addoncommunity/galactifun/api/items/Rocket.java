@@ -52,6 +52,7 @@ import io.github.addoncommunity.galactifun.core.managers.WorldManager;
 import io.github.addoncommunity.galactifun.util.BSUtils;
 import io.github.addoncommunity.galactifun.util.Util;
 import io.github.addoncommunity.galactifun.util.TeleportAccess;
+import io.github.addoncommunity.galactifun.util.RocketCargoTransfer;
 import io.papermc.paper.datacomponent.DataComponentTypes;
 import io.github.mooy1.infinitylib.common.PersistentType;
 import io.github.mooy1.infinitylib.common.Scheduler;
@@ -518,16 +519,17 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         Location sourceLocation = rocket.getLocation();
         World playerWorld = sourceLocation.getWorld();
 
-        // New launch pads keep cargo visible like a chest. Debit only after destination preflight
-        // and all non-mutating payload/visual preparation have succeeded.
+        // Physical debit and destination insertion share one bounded synchronous transaction.
+        // World drops and entity teleportation follow only after a successful inventory commit.
+        List<ItemStack> leftovers;
         try {
-            delivery.addAll(LaunchPadCore.takeVisibleCargoForLaunch(rocket));
-        } catch (LaunchPadCore.CargoDebitException failure) {
+            leftovers = RocketCargoTransfer.transfer(rocket, inv, delivery);
+        } catch (RocketCargoTransfer.TransferException failure) {
             Galactifun.instance().getLogger().log(java.util.logging.Level.SEVERE,
-                    "Rocket cargo debit failed at " + sourceLocation, failure);
+                    "Rocket cargo transfer failed at " + sourceLocation, failure);
             if (failure.rollbackComplete()) {
                 releaseLaunch(rocket, attempt);
-                Messages.red(p, "Launch aborted because the cargo could not be moved. Original cargo restored.");
+                Messages.red(p, "Launch aborted because the cargo could not be delivered. Original cargo restored.");
             } else {
                 // Do not unlock a partially restored launch or deliver any payload. Operator
                 // inspection is required; durable recovery across restart remains separate work.
@@ -536,17 +538,9 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
             return;
         }
 
-        // Remove the source before delivering its contents. Ordinary capacity leftovers are dropped
-        // at the destination. Failures after this debit still require a durable recovery design.
-        rocket.setType(Material.AIR);
-        SFStorage.remove(rocket);
         RocketLaunchRegistry.releaseAttempt(key, attempt);
-
-        for (ItemStack stack : delivery) {
-            Map<Integer, ItemStack> leftovers = inv.addItem(stack);
-            leftovers.values().forEach(leftover ->
-                    destBlock.getWorld().dropItemNaturally(destBlock.getLocation().add(0.5, 1, 0.5), leftover)
-            );
+        for (ItemStack leftover : leftovers) {
+            destBlock.getWorld().dropItemNaturally(destBlock.getLocation().add(0.5, 1, 0.5), leftover);
         }
 
         boolean showLaunchAnimation = false;

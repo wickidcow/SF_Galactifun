@@ -63,8 +63,9 @@ def download_pinned_paper(destination: Path) -> None:
 
 def compile_native_probe(root: Path, plugins: Path) -> None:
     """Build a CI-only JavaPlugin against the exact Paper 26.3 API."""
-    api_paths = list(Path.home().glob(
-        ".gradle/caches/modules-2/files-2.1/io.papermc.paper/paper-api/"
+    cache = Path(os.environ.get("GRADLE_USER_HOME", str(Path.home() / ".gradle"))) / "caches/modules-2/files-2.1"
+    api_paths = list(cache.glob(
+        "io.papermc.paper/paper-api/"
         "26.3.build.205-stable/*/paper-api-26.3.build.205-stable.jar"
     ))
     if len(api_paths) != 1:
@@ -74,12 +75,11 @@ def compile_native_probe(root: Path, plugins: Path) -> None:
     source = Path("scripts/native_probe/NativeAlienProbe.java").resolve()
     # The Paper API exposes Kyori Adventure interfaces on JavaPlugin supertypes.
     # Include the resolved, read-only compile API dependency jars for the probe.
-    adventure_jars = sorted(Path.home().glob(".gradle/caches/modules-2/files-2.1/net.kyori/*/*/*/*.jar"))
+    adventure_jars = sorted(cache.glob("net.kyori/*/*/*/*.jar"))
     if not adventure_jars:
         raise RuntimeError("Kyori Adventure Paper API compile dependencies were not resolved")
     # Core and Paper signatures also reference JetBrains annotations (javac
     # 25 fails with CompletionFailure if absent) and Guava.
-    cache = Path.home() / ".gradle/caches/modules-2/files-2.1"
     annotation_jars = sorted(cache.glob("org.jetbrains/annotations/*/*/*.jar"))
     if not annotation_jars:
         raise RuntimeError("JetBrains annotation compile dependency was not resolved")
@@ -165,6 +165,12 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Native rocket fuel admission witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_SOURCE_DEBIT_ROLLBACK_PASS beforeWrite=true afterWrite=true cargoExact=true fuelExact=true") != 1:
         raise RuntimeError(f"Native rocket source debit rollback witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
+    if output.count("NATIVE_ROCKET_DESTINATION_TRANSACTION_PASS insertBefore=true insertAfter=true sourceBefore=true sourceAfter=true success=true capacity=true metadataExact=true") != 1:
+        raise RuntimeError(f"Native rocket destination transaction witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
+    if output.count("NATIVE_ROCKET_DESTINATION_RESTART_PASS ") != (7 if cycle == 2 else 0):
+        raise RuntimeError(f"Native rocket destination restart witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
+    if output.count("NATIVE_ROCKET_FOREIGN_DESTINATION_PASS laterSlotPreserved=true rollbackRefused=true") != 1:
+        raise RuntimeError(f"Native foreign destination preservation failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_DESTINATION_PREFLIGHT_PASS actualChest=true injectedRejected=true replacedRejected=true sourceExact=true foreignExact=true") != 1:
         raise RuntimeError(f"Native rocket destination preflight witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_LAUNCH_CARGO_RESTART_PASS ") != (5 if cycle == 2 else 0):
