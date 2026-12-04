@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -140,13 +141,23 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
             time.sleep(0.25)
         if process.poll() is None:
             raise TimeoutError(f"Paper boot/restart cycle {cycle} did not complete within 180s")
-        log_reader.join(timeout=10)
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=15)
-        evidence.mkdir(parents=True, exist_ok=True)
-        (evidence / f"paper-cycle-{cycle}.log").write_text("".join(lines), encoding="utf-8")
+        try:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=15)
+        finally:
+            # Drain stdout on timeout/kill as well as normal shutdown before
+            # preserving the failure log and deleting the disposable server.
+            log_reader.join(timeout=10)
+            evidence.mkdir(parents=True, exist_ok=True)
+            (evidence / f"paper-cycle-{cycle}.log").write_text("".join(lines), encoding="utf-8")
+            if log_reader.is_alive():
+                message = f"Paper log reader did not drain within 10s on cycle {cycle}; retained log may be incomplete"
+                failure = sys.exception()
+                if failure is None:
+                    raise RuntimeError(message)
+                failure.add_note(message)
     output = "".join(lines)
     if process.returncode != 0 or not ready.is_set():
         raise RuntimeError(f"Paper failed to start/stop on cycle {cycle}; tail:\n" + "".join(lines[-65:]))
