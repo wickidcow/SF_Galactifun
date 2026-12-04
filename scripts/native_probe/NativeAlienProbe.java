@@ -56,11 +56,75 @@ public final class NativeAlienProbe extends JavaPlugin {
             stage = "NATIVE_LAUNCH_CARGO_CONSERVATION";
             verifyLaunchCargo(galactifun, world);
             getLogger().info("NATIVE_LAUNCH_CARGO_CONSERVATION_PASS");
+            stage = "NATIVE_ROCKET_ATTEMPT";
+            verifyRocketAttempt(galactifun, world);
+            getLogger().info("NATIVE_ROCKET_ATTEMPT_PASS");
         } catch (Throwable failure) {
             getLogger().log(Level.SEVERE, stage + "_FAIL", failure);
         }
     }
 
+
+    /** Exercise the actual loaded addon registry without claiming connected-player gameplay. */
+    private void verifyRocketAttempt(Plugin galactifun, World world) throws Exception {
+        Class<?> registry = galactifun.getClass().getClassLoader()
+                .loadClass("io.github.addoncommunity.galactifun.core.managers.RocketLaunchRegistry");
+        Class<?> reservation = galactifun.getClass().getClassLoader()
+                .loadClass(registry.getName() + "$Reservation");
+        var reserve = registry.getMethod("reserveAttempt", String.class, java.util.UUID.class);
+        var release = registry.getMethod("releaseAttempt", String.class, reservation);
+        var advance = registry.getMethod("advanceAttempt", String.class, reservation);
+        var current = registry.getMethod("isCurrentAttempt", String.class, reservation);
+        // Use a real registered rocket and actual native block-data flags; no connected player.
+        SlimefunItem rocketItem = SlimefunItem.getById("ION_ROCKET");
+        Class<?> rocketClass = galactifun.getClass().getClassLoader()
+                .loadClass("io.github.addoncommunity.galactifun.api.items.Rocket");
+        if (rocketItem == null || !rocketClass.isInstance(rocketItem)) {
+            throw new AssertionError("Registered native ion rocket missing");
+        }
+        Location location = new Location(world, 160, Math.max(world.getMinHeight() + 8, 64),
+                32 + 32 * Integer.getInteger("galactifun.probe.cycle", 0));
+        var chunk = location.getChunk();
+        chunk.addPluginChunkTicket(this);
+        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+        controller.getChunkData(chunk);
+        Block block = location.getBlock();
+        block.setType(rocketItem.getItem().getType(), false);
+        var data = controller.createBlock(location, rocketItem.getId());
+        if (!data.isDataLoaded()) throw new AssertionError("Native rocket block data not loaded");
+        data.setData("isLaunching", "true");
+        data.setData("launchState", "RESERVED");
+        data.setData("fuel", "7");
+        String key = world.getUID() + ":" + block.getX() + ":" + block.getY() + ":" + block.getZ();
+        var releaseLaunch = rocketClass.getDeclaredMethod("releaseLaunch", Block.class, reservation);
+        releaseLaunch.setAccessible(true);
+        java.util.UUID owner = java.util.UUID.randomUUID();
+        Object old = ((java.util.Optional<?>) reserve.invoke(null, key, owner)).orElseThrow();
+        if (!Boolean.TRUE.equals(release.invoke(null, key, old))) throw new AssertionError("Initial release failed");
+        Object next = ((java.util.Optional<?>) reserve.invoke(null, key, owner)).orElseThrow();
+        if (Boolean.TRUE.equals(releaseLaunch.invoke(null, block, old))
+                || ((java.util.Optional<?>) advance.invoke(null, key, old)).isPresent()
+                || !Boolean.TRUE.equals(current.invoke(null, key, next))
+                || !"true".equals(data.getData("isLaunching"))
+                || !"RESERVED".equals(data.getData("launchState"))) {
+            throw new AssertionError("Stale same-player callback changed new reservation");
+        }
+        Object launching = ((java.util.Optional<?>) advance.invoke(null, key, next)).orElseThrow();
+        data.setData("launchState", "LAUNCHING");
+        if (Boolean.TRUE.equals(releaseLaunch.invoke(null, block, next))
+                || ((java.util.Optional<?>) advance.invoke(null, key, next)).isPresent()
+                || !Boolean.TRUE.equals(current.invoke(null, key, launching))
+                || !"true".equals(data.getData("isLaunching"))
+                || !"LAUNCHING".equals(data.getData("launchState"))) {
+            throw new AssertionError("Stale timeout changed active launch");
+        }
+        if (!Boolean.TRUE.equals(releaseLaunch.invoke(null, block, launching))
+                || !"false".equals(data.getData("isLaunching"))
+                || !"READY".equals(data.getData("launchState"))
+                || !"7".equals(data.getData("fuel"))) {
+            throw new AssertionError("Exact attempt did not release cleanly without touching fuel");
+        }
+    }
 
     /** Native physical launch cargo, not a connected-player launch or destination delivery test. */
     private void verifyLaunchCargo(Plugin galactifun, World world) throws Exception {

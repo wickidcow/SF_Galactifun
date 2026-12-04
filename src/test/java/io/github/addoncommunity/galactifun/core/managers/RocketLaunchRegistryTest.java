@@ -2,6 +2,7 @@ package io.github.addoncommunity.galactifun.core.managers;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 
 import java.util.UUID;
 
@@ -33,6 +34,33 @@ class RocketLaunchRegistryTest {
         assertFalse(RocketLaunchRegistry.reserve(rocket, second));
         assertTrue(RocketLaunchRegistry.isOwnedBy(rocket, first, State.RESERVED));
         assertFalse(RocketLaunchRegistry.isOwnedBy(rocket, second, State.RESERVED));
+    }
+
+    @Test
+    void staleTimeoutAndChatCannotAffectNewSamePlayerAttempt() {
+        String key = "world:7:8:9";
+        UUID owner = UUID.randomUUID();
+        var first = RocketLaunchRegistry.reserveAttempt(key, owner).orElseThrow();
+        assertTrue(RocketLaunchRegistry.releaseAttempt(key, first));
+        var second = RocketLaunchRegistry.reserveAttempt(key, owner).orElseThrow();
+        assertNotSame(first, second);
+        assertFalse(RocketLaunchRegistry.isCurrentAttempt(key, first));
+        assertFalse(RocketLaunchRegistry.releaseAttempt(key, first));
+        assertTrue(RocketLaunchRegistry.advanceAttempt(key, first).isEmpty());
+        assertTrue(RocketLaunchRegistry.isCurrentAttempt(key, second));
+        var forged = new RocketLaunchRegistry.Reservation(owner, State.RESERVED);
+        assertFalse(RocketLaunchRegistry.releaseAttempt(key, forged));
+        assertTrue(RocketLaunchRegistry.advanceAttempt(key, forged).isEmpty());
+        var launching = RocketLaunchRegistry.advanceAttempt(key, second).orElseThrow();
+        assertTrue(RocketLaunchRegistry.isCurrentAttempt(key, launching));
+        assertTrue(RocketLaunchRegistry.advanceAttempt(key, second).isEmpty());
+        assertTrue(RocketLaunchRegistry.advanceAttempt(key, launching).isEmpty());
+        assertFalse(RocketLaunchRegistry.releaseAttempt(key, second));
+        assertTrue(RocketLaunchRegistry.releaseAttempt(key, launching));
+        assertFalse(RocketLaunchRegistry.releaseAttempt(key, launching));
+        var third = RocketLaunchRegistry.reserveAttempt(key, UUID.randomUUID()).orElseThrow();
+        assertFalse(RocketLaunchRegistry.releaseAttempt(key, launching));
+        assertTrue(RocketLaunchRegistry.isCurrentAttempt(key, third));
     }
 
     @Test

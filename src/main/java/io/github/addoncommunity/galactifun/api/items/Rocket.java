@@ -8,7 +8,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
+import java.util.Optional;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -47,6 +47,7 @@ import io.github.addoncommunity.galactifun.base.items.knowledge.KnowledgeLevel;
 import io.github.addoncommunity.galactifun.core.WorldSelector;
 import io.github.addoncommunity.galactifun.core.managers.RocketLaunchRegistry;
 import io.github.addoncommunity.galactifun.core.managers.RocketLaunchRegistry.State;
+import io.github.addoncommunity.galactifun.core.managers.RocketLaunchRegistry.Reservation;
 import io.github.addoncommunity.galactifun.core.managers.WorldManager;
 import io.github.addoncommunity.galactifun.util.BSUtils;
 import io.github.addoncommunity.galactifun.util.Util;
@@ -210,7 +211,8 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         }, (player, destination) -> {
             player.closeInventory();
 
-            if (!reserveLaunch(p, b)) {
+            Reservation attempt = reserveLaunch(p, b).orElse(null);
+            if (attempt == null) {
                 Messages.red(p, "Another player reserved this rocket first.");
                 return;
             }
@@ -219,7 +221,7 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
                     fuel,
                     (int) Math.ceil(destination.distanceTo(currentWorld) / (DISTANCE_PER_FUEL * eff))
             );
-            scheduleReservationTimeout(p, b);
+            scheduleReservationTimeout(p, b, attempt);
             Messages.yellow(p, "Destination reserved. Enter landing coordinates as <x> <z> (for example -123 456), or type anything else to cancel:");
 
             ChatUtils.awaitInput(p, input -> handleDestinationInput(
@@ -229,7 +231,8 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
                     input,
                     fuelType,
                     fuel,
-                    usedFuel
+                    usedFuel,
+                    attempt
             ));
         }).open(p);
     }
@@ -241,21 +244,23 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
             @Nonnull String input,
             @Nonnull String fuelType,
             int fuel,
-            int usedFuel
+            int usedFuel,
+            @Nonnull Reservation attempt
     ) {
         String key = rocketKey(rocket);
-        UUID owner = player.getUniqueId();
-        if (!RocketLaunchRegistry.isOwnedBy(key, owner, State.RESERVED)) {
+        if (!attempt.owner().equals(player.getUniqueId()) || attempt.state() != State.RESERVED
+                || !RocketLaunchRegistry.isCurrentAttempt(key, attempt)) {
             Messages.red(player, "This rocket reservation expired or was cancelled.");
             return;
         }
 
         if (!Util.COORD_PATTERN.matcher(input).matches()) {
             Messages.red(player, "Launch cancelled");
-            releaseLaunch(rocket, owner);
+            releaseLaunch(rocket, attempt);
             return;
         }
 
+        Reservation activeAttempt = attempt;
         try {
             String[] coords = Util.SPACE_PATTERN.split(input);
             Block destBlock = Util.getHighestBlockAt(
@@ -269,19 +274,22 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
 
             if (!destBlock.getWorld().getWorldBorder().isInside(destBlock.getLocation())) {
                 Messages.red(player, "Destination is outside of world border");
-                releaseLaunch(rocket, owner);
+                releaseLaunch(rocket, attempt);
                 return;
             }
             if (!Slimefun.getProtectionManager().hasPermission(player, destBlock, Interaction.PLACE_BLOCK)) {
                 Messages.red(player, "You do not have permission to land there");
-                releaseLaunch(rocket, owner);
+                releaseLaunch(rocket, attempt);
                 return;
             }
-            if (!beginLaunching(rocket, owner)) {
+            Reservation launching = RocketLaunchRegistry.advanceAttempt(key, attempt).orElse(null);
+            if (launching == null) {
                 Messages.red(player, "The rocket reservation is no longer valid.");
-                releaseLaunch(rocket, owner);
                 return;
             }
+            activeAttempt = launching;
+            BSUtils.addBlockInfo(rocket, IS_LAUNCHING, true);
+            SFStorage.setData(rocket, LAUNCH_STATE, State.LAUNCHING.name());
 
             Block down = destBlock.getRelative(BlockFace.DOWN);
             if (down.getType() == Material.CHEST) {
@@ -294,9 +302,9 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
             ItemStack fuelLeft = remainingFuel > 0
                     ? StackUtils.itemByIdOrType(fuelType).asQuantity(remainingFuel)
                     : null;
-            launch(player, rocket, fuelLeft, destination, destBlock);
+            launch(player, rocket, fuelLeft, destination, destBlock, launching);
         } catch (RuntimeException exception) {
-            releaseLaunch(rocket, owner);
+            releaseLaunch(rocket, activeAttempt);
             Galactifun.instance().getLogger().log(
                     java.util.logging.Level.SEVERE,
                     "Rocket launch validation failed for " + player.getName(),
@@ -306,47 +314,36 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         }
     }
 
-    private boolean reserveLaunch(@Nonnull Player player, @Nonnull Block rocket) {
-        String key = rocketKey(rocket);
-        if (!RocketLaunchRegistry.reserve(key, player.getUniqueId())) {
-            return false;
+    private Optional<Reservation> reserveLaunch(@Nonnull Player player, @Nonnull Block rocket) {
+        Optional<Reservation> reserved = RocketLaunchRegistry.reserveAttempt(rocketKey(rocket), player.getUniqueId());
+        if (reserved.isEmpty()) return reserved;
+        Reservation attempt = reserved.orElseThrow();
+        try {
+            BSUtils.addBlockInfo(rocket, IS_LAUNCHING, true);
+            SFStorage.setData(rocket, LAUNCH_STATE, State.RESERVED.name());
+            return reserved;
+        } catch (RuntimeException exception) {
+            releaseLaunch(rocket, attempt);
+            throw exception;
         }
-
-        BSUtils.addBlockInfo(rocket, IS_LAUNCHING, true);
-        SFStorage.setData(rocket, LAUNCH_STATE, State.RESERVED.name());
-        return true;
     }
 
-    private boolean beginLaunching(@Nonnull Block rocket, @Nonnull UUID owner) {
-        String key = rocketKey(rocket);
-        if (!RocketLaunchRegistry.markLaunching(key, owner)) {
-            return false;
-        }
-
-        BSUtils.addBlockInfo(rocket, IS_LAUNCHING, true);
-        SFStorage.setData(rocket, LAUNCH_STATE, State.LAUNCHING.name());
-        return true;
-    }
-
-    private static void releaseLaunch(@Nonnull Block rocket, @Nonnull UUID owner) {
-        RocketLaunchRegistry.release(rocketKey(rocket), owner);
+    private static boolean releaseLaunch(@Nonnull Block rocket, @Nonnull Reservation attempt) {
+        if (!RocketLaunchRegistry.releaseAttempt(rocketKey(rocket), attempt)) return false;
         if (SFStorage.item(rocket) instanceof Rocket) {
             BSUtils.addBlockInfo(rocket, IS_LAUNCHING, false);
             SFStorage.setData(rocket, LAUNCH_STATE, "READY");
         }
+        return true;
     }
 
-    private static void scheduleReservationTimeout(@Nonnull Player player, @Nonnull Block rocket) {
+    private static void scheduleReservationTimeout(@Nonnull Player player, @Nonnull Block rocket,
+                                                    @Nonnull Reservation attempt) {
         int timeoutSeconds = Galactifun.instance().getConfig().getInt("rockets.reservation-timeout-seconds", 60);
         timeoutSeconds = Math.max(15, Math.min(timeoutSeconds, 300));
-        String key = rocketKey(rocket);
-        UUID owner = player.getUniqueId();
         Scheduler.run(timeoutSeconds * 20, () -> {
-            if (RocketLaunchRegistry.isOwnedBy(key, owner, State.RESERVED)) {
-                releaseLaunch(rocket, owner);
-                if (player.isOnline()) {
-                    Messages.red(player, "Rocket reservation expired. Select the destination again when ready.");
-                }
+            if (releaseLaunch(rocket, attempt) && player.isOnline()) {
+                Messages.red(player, "Rocket reservation expired. Select the destination again when ready.");
             }
         });
     }
@@ -356,7 +353,8 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
             @Nonnull Block rocket,
             @Nullable ItemStack fuelLeft,
             @Nonnull PlanetaryWorld destination,
-            @Nonnull Block destBlock
+            @Nonnull Block destBlock,
+            @Nonnull Reservation attempt
     ) {
         World playerWorld = p.getWorld();
         new BukkitRunnable() {
@@ -382,7 +380,7 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         sendLaunchMessage(120, p, launchMessages);
         sendLaunchMessage(160, p, launchMessages);
 
-        Scheduler.run(200, () -> finishLaunch(p, rocket, fuelLeft, destination, destBlock));
+        Scheduler.run(200, () -> finishLaunch(p, rocket, fuelLeft, destination, destBlock, attempt));
     }
 
     private void finishLaunch(
@@ -390,27 +388,28 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
             @Nonnull Block rocket,
             @Nullable ItemStack fuelLeft,
             @Nonnull PlanetaryWorld destination,
-            @Nonnull Block destBlock
+            @Nonnull Block destBlock,
+            @Nonnull Reservation attempt
     ) {
-        UUID owner = p.getUniqueId();
         String key = rocketKey(rocket);
-        if (!RocketLaunchRegistry.isOwnedBy(key, owner, State.LAUNCHING)
+        if (!attempt.owner().equals(p.getUniqueId()) || attempt.state() != State.LAUNCHING
+                || !RocketLaunchRegistry.isCurrentAttempt(key, attempt)
                 || !SFStorage.isItem(rocket, this.getId())) {
-            releaseLaunch(rocket, owner);
+            releaseLaunch(rocket, attempt);
             return;
         }
 
         if (destBlock.getType() != Material.CHEST
                 || !Slimefun.getProtectionManager().hasPermission(p, destBlock, Interaction.PLACE_BLOCK)) {
             Messages.red(p, "Launch aborted safely because the landing chest is no longer available.");
-            releaseLaunch(rocket, owner);
+            releaseLaunch(rocket, attempt);
             return;
         }
 
         BlockState state = rocket.getState();
         if (!(state instanceof Skull skull)) {
             Messages.red(p, "Launch aborted safely because the rocket block state is invalid.");
-            releaseLaunch(rocket, owner);
+            releaseLaunch(rocket, attempt);
             return;
         }
 
@@ -418,7 +417,7 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         if (cargoStacks > this.storageCapacity) {
             Messages.red(p, "Launch aborted because the rocket is over cargo capacity (" + cargoStacks + "/"
                     + this.storageCapacity + " stacks). Remove some cargo and try again.");
-            releaseLaunch(rocket, owner);
+            releaseLaunch(rocket, attempt);
             return;
         }
 
@@ -450,7 +449,7 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         // the chest, leftovers are dropped at the destination instead of leaving a duplicate source.
         rocket.setType(Material.AIR);
         SFStorage.remove(rocket);
-        RocketLaunchRegistry.release(key, owner);
+        RocketLaunchRegistry.releaseAttempt(key, attempt);
 
         Chest chest = (Chest) PaperLib.getBlockState(destBlock, false).getState();
         Inventory inv = chest.getBlockInventory();
