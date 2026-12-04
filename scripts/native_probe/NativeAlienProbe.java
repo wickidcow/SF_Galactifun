@@ -175,12 +175,7 @@ public final class NativeAlienProbe extends JavaPlugin {
                 || !exact(expectedRemainder, menu.getItemInSlot(49))) {
             throw new AssertionError("Real pad ticker did not conserve the admitted fuel");
         }
-        // The existing GUI callback captures guiFuel; the live tank now contains selectedFuel.
-        // A later subtraction using the old value would omit precisely this admitted unit.
-        int exampleCost = 3;
-        if ((selectedFuel - exampleCost) - (guiFuel - exampleCost) != 1) {
-            throw new AssertionError("Stale-snapshot difference not reproduced");
-        }
+        // The GUI read is deliberately stale; the real reservation planner must use the live tank.
         Class<?> registry = galactifun.getClass().getClassLoader()
                 .loadClass("io.github.addoncommunity.galactifun.core.managers.RocketLaunchRegistry");
         Class<?> reservation = galactifun.getClass().getClassLoader()
@@ -194,12 +189,41 @@ public final class NativeAlienProbe extends JavaPlugin {
             if (!"8".equals(rocketData.getData("fuel")) || !exact(expectedRemainder, menu.getItemInSlot(49))) {
                 throw new AssertionError("Locked pad ticker admitted or removed fuel");
             }
+            Class<?> rocketClass = galactifun.getClass().getClassLoader()
+                    .loadClass("io.github.addoncommunity.galactifun.api.items.Rocket");
+            var planner = rocketClass.getDeclaredMethod("readReservedFuel", Block.class, reservation, double.class);
+            planner.setAccessible(true);
+            double unit = (double) rocketClass.getMethod("maxDistanceFor", int.class, String.class)
+                    .invoke(rocketItem, 1, fuelItem.getId());
+            Object plan = ((java.util.Optional<?>) planner.invoke(rocketItem, rocket, attempt, unit * 2.5)).orElseThrow();
+            var remaining = plan.getClass().getDeclaredMethod("remaining");
+            remaining.setAccessible(true);
+            var matches = rocketClass.getDeclaredMethod("matchesReservedFuel", Block.class, reservation, plan.getClass());
+            matches.setAccessible(true);
+            if (!Integer.valueOf(5).equals(remaining.invoke(plan))
+                    || !Boolean.TRUE.equals(matches.invoke(rocketItem, rocket, attempt, plan))) {
+                throw new AssertionError("Production planner lost the fuel admitted after the GUI read");
+            }
+            if (!((java.util.Optional<?>) planner.invoke(rocketItem, rocket, attempt, unit * 8.5)).isEmpty()) {
+                throw new AssertionError("Production planner accepted a destination beyond live fuel range");
+            }
+            rocketData.setData("fuel", "9");
+            try {
+                if (!Boolean.FALSE.equals(matches.invoke(rocketItem, rocket, attempt, plan))) {
+                    throw new AssertionError("Production launch guard accepted a changed tank");
+                }
+            } finally {
+                rocketData.setData("fuel", "8");
+            }
+            if (!exact(expectedRemainder, menu.getItemInSlot(49))) {
+                throw new AssertionError("Fuel planning mutated physical source stack");
+            }
         } finally {
             if (!Boolean.TRUE.equals(release.invoke(null, key, attempt))) {
                 throw new AssertionError("Fixture reservation did not release");
             }
         }
-        getLogger().info("NATIVE_ROCKET_FUEL_SNAPSHOT_WITNESS gui=7 selected=8 sourceBefore=3 sourceAfter=2 lockedStable=true");
+        getLogger().info("NATIVE_ROCKET_FUEL_SNAPSHOT_WITNESS gui=7 selected=8 sourceBefore=3 sourceAfter=2 lockedStable=true remaining=5 changedRejected=true");
     }
 
     /** Native physical launch cargo, not a connected-player launch or destination delivery test. */

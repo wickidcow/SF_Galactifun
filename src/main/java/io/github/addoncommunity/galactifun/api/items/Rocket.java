@@ -211,30 +211,86 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         }, (player, destination) -> {
             player.closeInventory();
 
+            if (!SFStorage.isItem(b, this.getId()) || !p.getWorld().equals(currentWorld.world())) {
+                Messages.red(p, "The rocket or departure world changed. Select a destination again.");
+                return;
+            }
+
             Reservation attempt = reserveLaunch(p, b).orElse(null);
             if (attempt == null) {
                 Messages.red(p, "Another player reserved this rocket first.");
                 return;
             }
 
-            int usedFuel = Math.min(
-                    fuel,
-                    (int) Math.ceil(destination.distanceTo(currentWorld) / (DISTANCE_PER_FUEL * eff))
-            );
-            scheduleReservationTimeout(p, b, attempt);
-            Messages.yellow(p, "Destination reserved. Enter landing coordinates as <x> <z> (for example -123 456), or type anything else to cancel:");
+            // The selector's earlier fuel read is presentation only. The synchronous pad
+            // ticker can admit more fuel while that GUI is open; reserve before reading again.
+            try {
+                LaunchFuel plan = readReservedFuel(b, attempt, destination.distanceTo(currentWorld)).orElse(null);
+                if (plan == null) {
+                    releaseLaunch(b, attempt);
+                    Messages.red(p, "The rocket no longer has valid fuel for this destination. Select again.");
+                    return;
+                }
+                scheduleReservationTimeout(p, b, attempt);
+                Messages.yellow(p, "Destination reserved. Enter landing coordinates as <x> <z> (for example -123 456), or type anything else to cancel:");
 
-            ChatUtils.awaitInput(p, input -> handleDestinationInput(
-                    p,
-                    b,
-                    destination,
-                    input,
-                    fuelType,
-                    fuel,
-                    usedFuel,
-                    attempt
-            ));
+                ChatUtils.awaitInput(p, input -> handleDestinationInput(
+                        p,
+                        b,
+                        destination,
+                        input,
+                        plan,
+                        attempt
+                ));
+            } catch (RuntimeException exception) {
+                releaseLaunch(b, attempt);
+                Galactifun.instance().getLogger().log(java.util.logging.Level.SEVERE,
+                        "Rocket fuel reservation failed", exception);
+                Messages.red(p, "Launch cancelled because the reservation could not be prepared.");
+            }
         }).open(p);
+    }
+
+    private record LaunchFuel(String type, int amount, int cost) {
+        int remaining() {
+            return amount - cost;
+        }
+    }
+
+    private Optional<LaunchFuel> readReservedFuel(Block rocket, Reservation attempt, double distance) {
+        if (attempt.state() != State.RESERVED || !RocketLaunchRegistry.isCurrentAttempt(rocketKey(rocket), attempt)
+                || !SFStorage.isItem(rocket, this.getId()) || !Double.isFinite(distance) || distance < 0D) {
+            return Optional.empty();
+        }
+
+        String type = SFStorage.getData(rocket.getLocation(), "fuelType");
+        Double efficiency = type == null ? null : allowedFuels.get(type);
+        if (efficiency == null || !Double.isFinite(efficiency) || efficiency <= 0D) return Optional.empty();
+
+        int amount;
+        try {
+            amount = Integer.parseInt(SFStorage.getData(rocket.getLocation(), "fuel"));
+        } catch (NumberFormatException invalidFuel) {
+            return Optional.empty();
+        }
+        double cost = Math.ceil(distance / (DISTANCE_PER_FUEL * efficiency));
+        if (amount <= 0 || amount > fuelCapacity || !Double.isFinite(cost) || cost > amount) {
+            return Optional.empty();
+        }
+        return Optional.of(new LaunchFuel(type, amount, (int) cost));
+    }
+
+    private boolean matchesReservedFuel(Block rocket, Reservation attempt, LaunchFuel plan) {
+        if (!RocketLaunchRegistry.isCurrentAttempt(rocketKey(rocket), attempt)
+                || !SFStorage.isItem(rocket, this.getId())
+                || !plan.type().equals(SFStorage.getData(rocket.getLocation(), "fuelType"))) {
+            return false;
+        }
+        try {
+            return Integer.parseInt(SFStorage.getData(rocket.getLocation(), "fuel")) == plan.amount();
+        } catch (NumberFormatException invalidFuel) {
+            return false;
+        }
     }
 
     private void handleDestinationInput(
@@ -242,9 +298,7 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
             @Nonnull Block rocket,
             @Nonnull PlanetaryWorld destination,
             @Nonnull String input,
-            @Nonnull String fuelType,
-            int fuel,
-            int usedFuel,
+            @Nonnull LaunchFuel plan,
             @Nonnull Reservation attempt
     ) {
         String key = rocketKey(rocket);
@@ -262,6 +316,11 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
 
         Reservation activeAttempt = attempt;
         try {
+            if (!matchesReservedFuel(rocket, attempt, plan)) {
+                releaseLaunch(rocket, attempt);
+                Messages.red(player, "The reserved fuel changed. Select a destination again.");
+                return;
+            }
             String[] coords = Util.SPACE_PATTERN.split(input);
             Block destBlock = Util.getHighestBlockAt(
                     destination.world(),
@@ -298,11 +357,7 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
                 destBlock.setType(Material.CHEST);
             }
 
-            int remainingFuel = Math.max(0, fuel - usedFuel);
-            ItemStack fuelLeft = remainingFuel > 0
-                    ? StackUtils.itemByIdOrType(fuelType).asQuantity(remainingFuel)
-                    : null;
-            launch(player, rocket, fuelLeft, destination, destBlock, launching);
+            launch(player, rocket, plan, destination, destBlock, launching);
         } catch (RuntimeException exception) {
             releaseLaunch(rocket, activeAttempt);
             Galactifun.instance().getLogger().log(
@@ -351,7 +406,7 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
     private void launch(
             @Nonnull Player p,
             @Nonnull Block rocket,
-            @Nullable ItemStack fuelLeft,
+            @Nonnull LaunchFuel plan,
             @Nonnull PlanetaryWorld destination,
             @Nonnull Block destBlock,
             @Nonnull Reservation attempt
@@ -380,13 +435,13 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         sendLaunchMessage(120, p, launchMessages);
         sendLaunchMessage(160, p, launchMessages);
 
-        Scheduler.run(200, () -> finishLaunch(p, rocket, fuelLeft, destination, destBlock, attempt));
+        Scheduler.run(200, () -> finishLaunch(p, rocket, plan, destination, destBlock, attempt));
     }
 
     private void finishLaunch(
             @Nonnull Player p,
             @Nonnull Block rocket,
-            @Nullable ItemStack fuelLeft,
+            @Nonnull LaunchFuel plan,
             @Nonnull PlanetaryWorld destination,
             @Nonnull Block destBlock,
             @Nonnull Reservation attempt
@@ -420,6 +475,19 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
             releaseLaunch(rocket, attempt);
             return;
         }
+
+        if (!matchesReservedFuel(rocket, attempt, plan)) {
+            Messages.red(p, "Launch aborted because the reserved fuel changed.");
+            releaseLaunch(rocket, attempt);
+            return;
+        }
+        ItemStack fuelTemplate = plan.remaining() > 0 ? StackUtils.itemByIdOrType(plan.type()) : null;
+        if (plan.remaining() > 0 && fuelTemplate == null) {
+            Messages.red(p, "Launch aborted because the reserved fuel item is unavailable.");
+            releaseLaunch(rocket, attempt);
+            return;
+        }
+        ItemStack fuelLeft = fuelTemplate == null ? null : fuelTemplate.asQuantity(plan.remaining());
 
         Messages.yellow(p, "Verifying blast awesomeness...");
 
