@@ -5,6 +5,11 @@ import io.github.addoncommunity.galactifun.util.SFStorage;
 import io.github.addoncommunity.galactifun.util.Messages;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.function.BiConsumer;
+import java.util.function.IntFunction;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -198,19 +203,97 @@ public final class LaunchPadCore extends TickingMenuBlock {
             return cargo;
         }
 
-        for (int slot : CARGO_SLOTS) {
-            ItemStack item = menu.getItemInSlot(slot);
-            if (item == null || item.getType().isAir()) {
-                continue;
-            }
+        return debitVisibleCargo(menu::getItemInSlot, (slot, item) -> menu.replaceExistingItem(slot, item));
+    }
 
-            // Cargo is physical inventory, not a recipe input. Virtual consumption can
-            // retain or transform the source stack while the full clone is delivered.
-            ItemStack payload = item.clone();
-            menu.replaceExistingItem(slot, null);
-            cargo.add(payload);
+    /** Reports whether a failed physical debit was fully restored. */
+    public static final class CargoDebitException extends IllegalStateException {
+        private final boolean rollbackComplete;
+
+        private CargoDebitException(RuntimeException cause, boolean rollbackComplete) {
+            super("Rocket cargo debit failed; rollback complete=" + rollbackComplete, cause);
+            this.rollbackComplete = rollbackComplete;
         }
-        return cargo;
+
+        public boolean rollbackComplete() {
+            return rollbackComplete;
+        }
+    }
+
+    // Synchronous Paper transaction over the bounded cargo slots only. This is not a
+    // persistent journal or a cross-region transaction. Never call virtual consumption.
+    private static List<ItemStack> debitVisibleCargo(IntFunction<ItemStack> read,
+                                                     BiConsumer<Integer, ItemStack> write) {
+        Map<Integer, ItemStack> before = new LinkedHashMap<>();
+        List<ItemStack> cargo = new ArrayList<>();
+        List<Integer> attempted = new ArrayList<>();
+        try {
+            for (int slot : CARGO_SLOTS) {
+                ItemStack item = read.apply(slot);
+                if (!emptyCargo(item)) {
+                    before.put(slot, item.clone());
+                    cargo.add(item.clone());
+                } else {
+                    before.put(slot, null);
+                }
+            }
+            for (var entry : before.entrySet()) {
+                if (!sameCargo(entry.getValue(), read.apply(entry.getKey()))) {
+                    throw new IllegalStateException("Cargo changed before debit: slot " + entry.getKey());
+                }
+                if (entry.getValue() == null) continue;
+                // Include the current slot before writing: a writer can fail after clearing it.
+                attempted.add(entry.getKey());
+                write.accept(entry.getKey(), null);
+                if (!emptyCargo(read.apply(entry.getKey()))) {
+                    throw new IllegalStateException("Cargo debit did not clear slot " + entry.getKey());
+                }
+            }
+            for (int slot : CARGO_SLOTS) {
+                if (!emptyCargo(read.apply(slot))) {
+                    throw new IllegalStateException("Cargo changed during debit: slot " + slot);
+                }
+            }
+            return cargo;
+        } catch (RuntimeException failure) {
+            boolean restored = true;
+            for (int slot : attempted.reversed()) {
+                try {
+                    ItemStack current = read.apply(slot);
+                    ItemStack original = before.get(slot);
+                    if (sameCargo(original, current)) continue;
+                    if (!emptyCargo(current)) {
+                        restored = false; // Do not overwrite an unexpected foreign stack.
+                        continue;
+                    }
+                    write.accept(slot, original.clone());
+                } catch (RuntimeException rollbackFailure) {
+                    restored = false;
+                    failure.addSuppressed(rollbackFailure);
+                }
+            }
+            for (var entry : before.entrySet()) {
+                try {
+                    if (!sameCargo(entry.getValue(), read.apply(entry.getKey()))) restored = false;
+                } catch (RuntimeException verificationFailure) {
+                    restored = false;
+                    failure.addSuppressed(verificationFailure);
+                }
+            }
+            // No writes occur until the complete snapshot is captured.
+            throw new CargoDebitException(failure, restored);
+        }
+    }
+
+    private static boolean emptyCargo(ItemStack item) {
+        return item == null || item.getType().isAir() || item.getAmount() <= 0;
+    }
+
+    private static boolean sameCargo(ItemStack expected, ItemStack actual) {
+        if (emptyCargo(expected) || emptyCargo(actual)) {
+            return emptyCargo(expected) && emptyCargo(actual);
+        }
+        return Arrays.equals(expected.serializeAsBytes(), actual.serializeAsBytes());
     }
 
     private static void updateStatus(@Nonnull BlockMenu menu, @Nonnull Block rocketBlock, @Nonnull Rocket rocket) {

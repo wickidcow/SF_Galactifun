@@ -520,7 +520,21 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
 
         // New launch pads keep cargo visible like a chest. Debit only after destination preflight
         // and all non-mutating payload/visual preparation have succeeded.
-        delivery.addAll(LaunchPadCore.takeVisibleCargoForLaunch(rocket));
+        try {
+            delivery.addAll(LaunchPadCore.takeVisibleCargoForLaunch(rocket));
+        } catch (LaunchPadCore.CargoDebitException failure) {
+            Galactifun.instance().getLogger().log(java.util.logging.Level.SEVERE,
+                    "Rocket cargo debit failed at " + sourceLocation, failure);
+            if (failure.rollbackComplete()) {
+                releaseLaunch(rocket, attempt);
+                Messages.red(p, "Launch aborted because the cargo could not be moved. Original cargo restored.");
+            } else {
+                // Do not unlock a partially restored launch or deliver any payload. Operator
+                // inspection is required; durable recovery across restart remains separate work.
+                Messages.red(p, "Launch stopped. Cargo recovery requires administrator inspection.");
+            }
+            return;
+        }
 
         // Remove the source before delivering its contents. Ordinary capacity leftovers are dropped
         // at the destination. Failures after this debit still require a durable recovery design.

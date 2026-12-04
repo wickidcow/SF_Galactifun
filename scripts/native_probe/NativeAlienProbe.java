@@ -364,6 +364,39 @@ public final class NativeAlienProbe extends JavaPlugin {
             menu.replaceExistingItem(35, second.clone());
             menu.replaceExistingItem(49, fuel.clone());
             List<ItemStack> expected = List.of(incoming.clone(), second.clone());
+            if (variant.equals("ordinary")) {
+                var debit = take.getDeclaringClass().getDeclaredMethod("debitVisibleCargo",
+                        java.util.function.IntFunction.class, java.util.function.BiConsumer.class);
+                debit.setAccessible(true);
+                for (boolean afterWrite : new boolean[] {false, true}) {
+                    AtomicInteger injected = new AtomicInteger();
+                    java.util.function.IntFunction<ItemStack> read = menu::getItemInSlot;
+                    java.util.function.BiConsumer<Integer, ItemStack> write = (slot, item) -> {
+                        if (slot == 35 && item == null) {
+                            injected.incrementAndGet();
+                            if (afterWrite) menu.replaceExistingItem(slot, null);
+                            throw new IllegalStateException("native fixture: source debit failed");
+                        }
+                        menu.replaceExistingItem(slot, item);
+                    };
+                    try {
+                        debit.invoke(null, read, write);
+                        throw new AssertionError("Failed debit returned a payload");
+                    } catch (java.lang.reflect.InvocationTargetException exception) {
+                        Throwable cause = exception.getCause();
+                        if (!cause.getClass().getSimpleName().equals("CargoDebitException")
+                                || !Boolean.TRUE.equals(cause.getClass().getMethod("rollbackComplete").invoke(cause))) {
+                            throw new AssertionError("Native cargo rollback not verified", cause);
+                        }
+                    }
+                    if (injected.get() != 1 || !exact(incoming, menu.getItemInSlot(0))
+                            || !exact(second, menu.getItemInSlot(35))
+                            || !exact(fuel, menu.getItemInSlot(49))) {
+                        throw new AssertionError("Source debit fault changed original cargo or fuel");
+                    }
+                }
+                getLogger().info("NATIVE_ROCKET_SOURCE_DEBIT_ROLLBACK_PASS beforeWrite=true afterWrite=true cargoExact=true fuelExact=true");
+            }
             @SuppressWarnings("unchecked")
             List<ItemStack> delivered = (List<ItemStack>) take.invoke(null, block.getRelative(BlockFace.UP));
             boolean deliveryExact = delivered.size() == 2 && exact(expected.get(0), delivered.get(0))
