@@ -9,9 +9,14 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 
 PAPER_SHA = "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364"
 CORE_SHA = "1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73"
+BRIDGE_SHA = {
+    "ViaVersion-5.12.3.jar": "f7ee2e4f5bc9fd3fa93f4f5ae7e8a2292eb8adf8a0fbdbffbf880833bb4d7259",
+    "ViaBackwards-5.12.3.jar": "181f3aadbd172ddc1819e2114d0c2aeccc640f2f1adf6d92144bfbedf1a96e83",
+}
 SOURCE = Path(__file__).resolve().parent.parent
 PROBE = SOURCE / "scripts/native_probe/NativeTeleportPermitProbe.java"
 CLIENT = SOURCE / "scripts/teleport-client/client.cjs"
@@ -40,11 +45,15 @@ def send(process, command):
     process.stdin.flush()
 
 
-def wait_text(path, predicate, process, timeout):
+def wait_text(path, predicate, process, timeout, client_log=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         text = path.read_text(errors="replace")
         require("NATIVE_TELEPORT_FAIL" not in text, "Connected native fixture failed; see retained log")
+        if client_log is not None:
+            client = client_log.read_text(errors="replace")
+            require(not re.search(r"(?m)^Error:|^Kicked:|^Unexpected disconnect:", client),
+                    "Protocol client failed; see retained client log")
         if predicate(text):
             return text
         require(process.poll() is None, "Process exited before required marker: " + str(path))
@@ -105,12 +114,12 @@ def run_boot(server, evidence, paper, java, boot):
             wait_text(client_log, lambda t: "GF_CLIENT_READY" in t, client_process, 30)
             send(client_process, "connect")
             if boot == 1:
-                wait_text(server_log, lambda t: "NATIVE_TELEPORT_RECONNECT_REQUEST" in t, server_process, 90)
+                wait_text(server_log, lambda t: "NATIVE_TELEPORT_RECONNECT_REQUEST" in t, server_process, 90, client_log)
                 send(client_process, "disconnect")
                 wait_text(server_log, lambda t: "NATIVE_TELEPORT_QUIT_OBSERVED" in t, server_process, 30)
                 wait_text(client_log, lambda t: t.count("GF_CLIENT_END") == 1, client_process, 30)
                 send(client_process, "connect")
-            wait_text(server_log, lambda t: f"NATIVE_TELEPORT_PASS boot={boot}" in t, server_process, 90)
+            wait_text(server_log, lambda t: f"NATIVE_TELEPORT_PASS boot={boot}" in t, server_process, 90, client_log)
             stop(client_process, "stop", 15)
             stop(server_process, "stop", 60)
         finally:
@@ -125,7 +134,7 @@ def run_boot(server, evidence, paper, java, boot):
 
 def main():
     parser = argparse.ArgumentParser()
-    for arg in ("work", "paper", "addon", "core"):
+    for arg in ("work", "paper", "addon", "core", "bridge-dir"):
         parser.add_argument("--" + arg, type=Path, required=True)
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--source-tree", required=True)
@@ -144,10 +153,13 @@ def main():
                                        cwd=SOURCE, text=True).strip(), "Tracked edits are not allowed")
     require(digest(args.paper) == PAPER_SHA and digest(args.core) == CORE_SHA
             and digest(args.addon) == args.addon_sha256, "Pinned server/core/addon hash mismatch")
+    for name, expected in BRIDGE_SHA.items():
+        require(digest(args.bridge_dir / name) == expected, "Pinned test-only bridge mismatch: " + name)
     inputs = [PROBE, CLIENT, CLIENT.parent / "package.json", CLIENT.parent / "package-lock.json", Path(__file__).resolve()]
     (evidence / "inputs.json").write_text(json.dumps({
         "source_commit": args.source_commit, "source_tree": args.source_tree,
         "paper_sha256": PAPER_SHA, "core_sha256": CORE_SHA, "addon_sha256": args.addon_sha256,
+        "wire_version": "26.1", "test_only_protocol_bridge": BRIDGE_SHA,
         "source_hashes": {str(p.relative_to(SOURCE)): digest(p) for p in inputs},
         "scope": "Real connected offline loopback player; real world-manager teleport events; not full rocket or Stargate UI launch",
     }, indent=2) + "\n")
@@ -169,9 +181,16 @@ def main():
                     "-C", str(classes), "."], check=True)
     shutil.copyfile(args.addon, plugins / "SF_Galactifun.jar")
     shutil.copyfile(args.core, plugins / "Slimefun-Legacy.jar")
+    for name in BRIDGE_SHA:
+        shutil.copyfile(args.bridge_dir / name, plugins / name)
+    actor = "GfPermitProbe"
+    actor_id = str(uuid.UUID(bytes=hashlib.md5(("OfflinePlayer:" + actor).encode()).digest(), version=3))
+    (server / "whitelist.json").write_text(json.dumps([{"name": actor, "uuid": actor_id}]) + "\n")
+    (server / "ops.json").write_text("[]\n")
     (server / "eula.txt").write_text("eula=true\n")
     (server / "server.properties").write_text("online-mode=false\nserver-ip=127.0.0.1\nserver-port=25644\n"
         "spawn-protection=0\nview-distance=2\nsimulation-distance=2\nlevel-type=minecraft:flat\nmax-players=1\n"
+        "enforce-secure-profile=false\nwhite-list=true\nenforce-whitelist=true\npause-when-empty-seconds=-1\n"
         'generator-settings={"biome":"minecraft:plains","layers":[{"block":"minecraft:bedrock","height":1},'
         '{"block":"minecraft:stone","height":2},{"block":"minecraft:grass_block","height":1}]}\n')
     (plugins / "Galactifun").mkdir()
@@ -179,6 +198,8 @@ def main():
     receipts = [run_boot(server, evidence, args.paper.resolve(), java, boot) for boot in (1, 2)]
     require(digest(plugins / "SF_Galactifun.jar") == args.addon_sha256
             and digest(plugins / "Slimefun-Legacy.jar") == CORE_SHA, "Runtime plugin bytes changed")
+    for name, expected in BRIDGE_SHA.items():
+        require(digest(plugins / name) == expected, "Runtime bridge bytes changed: " + name)
     (evidence / "qualification.json").write_text(json.dumps({"receipts": receipts, "status": "PASS"}, indent=2) + "\n")
     print("PASS: connected native travel, reconnect, historical marker and independent JVM restart")
 
