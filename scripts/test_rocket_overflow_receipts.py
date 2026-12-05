@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Read-only positive and deliberately corrupted native-proof controls."""
+import argparse
+import base64
+import copy
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import struct
+import tempfile
+
+import run_native_rocket_overflow as runner
+import verify_rocket_overflow_receipts as reader
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def change_tag(item, old, new):
+    for key in ("bytes", "unitBytes"):
+        raw = gzip.decompress(base64.b64decode(item[key], validate=True))
+        reader.require(raw.count(old) == 1, "Mutation target must occur exactly once")
+        item[key] = base64.b64encode(gzip.compress(raw.replace(old, new), mtime=0)).decode()
+
+
+def change_cargo_metadata(row, old, new):
+    change_tag(row["cargoBefore"][0], old, new)
+    change_tag(row["expectedDelivery"][2], old, new)
+
+
+def controls(proof, log, evidence):
+    originals = {name: json.loads((proof / (name + ".json")).read_text()) for name in reader.FIXED_CASES}
+    original_hashes = {str(path.resolve()): digest(path) for path in sorted(proof.glob("*.json"))}
+    original_hashes[str(log.resolve())] = digest(log)
+    reader.require(reader.review_fixed(proof)["result"] == "BOUNDED_EXPECTATIONS_PASS", "Original native proof rejected")
+    full_log = log.read_text()
+    log_review = runner.inspect_log(full_log, reader.FIXED_CASES, True)
+    rejected = []
+
+    def rejects(name, action):
+        try:
+            action()
+        except RuntimeError as failure:
+            rejected.append({"control": name, "rejection": str(failure)})
+        else:
+            raise RuntimeError("Corrupted native proof was accepted: " + name)
+
+    mutations = [
+        ("declared amount disagrees with full bytes", "success", lambda row: row["cargoBefore"][0].update(amount=1)),
+        ("typed PDC long changes in both native images", "success", lambda row: change_cargo_metadata(
+            row, struct.pack(">q", 9007199254741111), struct.pack(">q", 9007199254741112))),
+        ("typed PDC byte array changes in both native images", "success", lambda row: change_cargo_metadata(
+            row, bytes((255, 0, 0, 128)), bytes((255, 0, 0, 127)))),
+        ("abort spends original stored fuel", "cancel_first", lambda row: row["sourceDataAfter"].update(fuel="5")),
+        ("abort loses original skull profile", "cancel_later", lambda row: row.update(skullProfileAfter=None)),
+        ("late cancellation witness disappears", "late_cancel", lambda row: row["finalEvents"][0].update(cancelled=False)),
+        ("late uncancellation witness disappears", "late_uncancel", lambda row: row["finalEvents"][0].update(cancelled=True)),
+        ("captured owned item is omitted", "writer_after", lambda row: row["seenEntitiesAfter"].pop()),
+        ("owned item survives successful rollback", "writer_before", lambda row: row["seenEntitiesAfter"][0].update(valid=True, dead=False)),
+        ("foreign control entity disappears", "returned_foreign", lambda row: row["localItemsAfter"].clear()),
+        ("uncertain launch is unlocked", "transformed", lambda row: row.update(lockedAfter=False)),
+        ("foreign same-ID source flags are reset", "source_replaced", lambda row: row["sourceDataAfter"].update(isLaunching="false", launchState="READY")),
+        ("already-delivered cargo is recreated", "disappeared_admitted", lambda row: row["cargoAfter"].__setitem__(25, row["cargoBefore"][25])),
+        ("foreign destination slot is erased", "destination_slot_replaced", lambda row: row["actualDestinationAfter"].__setitem__(8, None)),
+        ("stale chest backend is accepted", "destination_chest_replaced", lambda row: row.update(destinationBackendStillSame=True)),
+        ("external spill item is removed", "destination_block_replaced", lambda row: row["localItemsAfter"].pop()),
+        ("external spill entity is claimed as owned", "destination_chest_replaced", lambda row: row["destinationSpawnEvents"][0].update(uuid=row["events"][0]["entity"]["uuid"])),
+        ("foreign cargo slot is overwritten", "cargo_replaced", lambda row: row["cargoAfter"].__setitem__(35, row["cargoBefore"][35])),
+    ]
+    with tempfile.TemporaryDirectory(prefix="galactifun-overflow-reader-controls-") as folder:
+        temporary = Path(folder)
+        for name in reader.FIXED_CASES:
+            shutil.copyfile(proof / (name + ".json"), temporary / (name + ".json"))
+        for label, name, mutate in mutations:
+            row = copy.deepcopy(originals[name])
+            mutate(row)
+            target = temporary / (name + ".json")
+            target.write_text(json.dumps(row) + "\n")
+            rejects(label, lambda: reader.review_fixed(temporary))
+            shutil.copyfile(proof / (name + ".json"), target)
+
+    log_mutations = {
+        "wrong declared transaction cause": full_log.replace(
+            "Caused by: java.lang.IllegalStateException: Native overflow item was not admitted exactly",
+            "Caused by: java.lang.IllegalStateException: unrelated runtime failure", 1),
+        "wrong rollback-complete result": full_log.replace("rollback complete=true", "rollback complete=false", 1),
+        "unexpected suppressed transaction error": full_log.replace(
+            "Caused by: java.lang.IllegalStateException: Native overflow item was not admitted exactly",
+            "Suppressed: java.lang.IllegalStateException: unexpected storage failure\nCaused by: java.lang.IllegalStateException: Native overflow item was not admitted exactly", 1),
+        "unexpected shutdown storage exception": full_log + "\n[00:00:00 ERROR]: failed to save chunk\njava.lang.IllegalStateException: disk\n",
+        "unexpected owner-thread failure": full_log + "\n[00:00:00 WARN]: Thread failed main thread check: Accessing poi chunk off-main\n",
+        "late external network error": full_log + "\n[00:00:00 ERROR]: [PaperVersionFetcher] Error while parsing version\njava.net.UnknownHostException: fill.papermc.io\n",
+    }
+    for label, changed in log_mutations.items():
+        reader.require(changed != full_log, "Log mutation did not change proof")
+        rejects(label, lambda: runner.inspect_log(changed, reader.FIXED_CASES, True))
+    clean_review = copy.deepcopy(log_review)
+    clean_review["classified_startup_network_failures"] = []
+    runner.require_clean_log(clean_review)
+    contaminated = copy.deepcopy(clean_review)
+    contaminated["classified_startup_network_failures"] = ["java.net.UnknownHostException: fill.papermc.io"]
+    rejects("strict CI rejects classified startup DNS", lambda: runner.require_clean_log(contaminated))
+    reader.require(all(digest(Path(path)) == expected for path, expected in original_hashes.items()),
+                   "Reader controls changed original native evidence")
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    report = {
+        "result": "PASS", "kind": "Reader corruption controls, not additional native executions",
+        "positive_native_case_count": 20, "negative_control_count": len(rejected), "negative_controls": rejected,
+        "original_proof_unchanged": original_hashes,
+        "source_hashes": {name: digest(Path(__file__).with_name(name)) for name in
+                          ("verify_rocket_overflow_receipts.py", "run_native_rocket_overflow.py", "test_rocket_overflow_receipts.py")},
+        "original_startup_network_blocks": len(log_review["classified_startup_network_failures"]),
+    }
+    evidence.write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--proof", type=Path, required=True)
+    parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--evidence", type=Path, required=True)
+    args = parser.parse_args()
+    report = controls(args.proof, args.log, args.evidence)
+    print(json.dumps({"result": report["result"], "negative_controls_rejected": report["negative_control_count"]}))

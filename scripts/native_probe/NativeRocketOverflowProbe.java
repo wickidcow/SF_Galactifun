@@ -1,0 +1,452 @@
+package test.galactifun;
+
+import com.google.gson.GsonBuilder;
+import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItem;
+import io.github.thebusybiscuit.slimefun4.implementation.Slimefun;
+import io.papermc.paper.datacomponent.DataComponentTypes;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.World;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.Chest;
+import org.bukkit.block.Skull;
+import org.bukkit.entity.Item;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.entity.ItemSpawnEvent;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.Inventory;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.java.JavaPlugin;
+
+/** Actual native finishLaunch and ItemSpawnEvent observations; actor is synthetic, never a connected-player claim. */
+public final class NativeRocketOverflowProbe extends JavaPlugin implements Listener {
+    private String activeCase;
+    private int cancelAt;
+    private int spawnCount;
+    private final List<Map<String, Object>> events = new ArrayList<>();
+    private final List<Item> seenEntities = new ArrayList<>();
+    private final List<ItemSpawnEvent> spawnEvents = new ArrayList<>();
+    private final List<Map<String, Object>> destinationSpawnEvents = new ArrayList<>();
+    private Block activeRocket;
+    private Block activePad;
+    private Block activeDestination;
+    private me.mrCookieSlime.Slimefun.api.inventory.BlockMenu activeMenu;
+    private Inventory recovery;
+    private Item foreignControl;
+    private ItemStack replacement;
+    private Listener lateListener;
+    private Map<String, String> foreignSourceData;
+    private String foreignSourcePdc;
+    private int writerCalls;
+    private int sourceWrites;
+
+    @Override public void onEnable() {
+        Bukkit.getPluginManager().registerEvents(this, this);
+        Bukkit.getScheduler().runTaskLater(this, this::runCases, 60L);
+    }
+
+    private NamespacedKey key(String name) { return new NamespacedKey(this, name); }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onItemSpawn(ItemSpawnEvent event) {
+        if (activeCase == null) return;
+        String marker = event.getEntity().getItemStack().getItemMeta().getPersistentDataContainer()
+                .get(key("case"), PersistentDataType.STRING);
+        if (!activeCase.equals(marker)) {
+            if ((activeCase.equals("destination_block_replaced") || activeCase.equals("destination_chest_replaced"))
+                    && event.getLocation().distanceSquared(activeDestination.getLocation().add(0.5, 1, 0.5)) < 16)
+                destinationSpawnEvents.add(entity(event.getEntity()));
+            return;
+        }
+        Integer cargoSlot = event.getEntity().getItemStack().getItemMeta().getPersistentDataContainer().get(key("slot"), PersistentDataType.INTEGER);
+        if (cargoSlot != null && cargoSlot < 25) {
+            destinationSpawnEvents.add(entity(event.getEntity()));
+            return;
+        }
+        spawnCount++;
+        Map<String, Object> beforeFault = stack(event.getEntity().getItemStack());
+        if (spawnCount == cancelAt) event.setCancelled(true);
+        if (spawnCount == 2) {
+            switch (activeCase) {
+                case "transformed" -> event.getEntity().setItemStack(replacement.clone());
+                case "disappeared_admitted" -> {
+                    Item first = seenEntities.get(0);
+                    if (!first.isValid() || !recovery.addItem(first.getItemStack().clone()).isEmpty())
+                        throw new AssertionError("Native delivered-item control failed");
+                    first.remove();
+                    event.setCancelled(true);
+                }
+                case "source_replaced" -> {
+                    activeRocket.setType(Material.AIR, false);
+                    activeRocket.setType(Material.PLAYER_HEAD, false);
+                    var data = Slimefun.getDatabaseManager().getBlockDataController().getBlockData(activeRocket.getLocation());
+                    data.setData("fuel", "9");
+                    data.setData("unknown-owner-note", "foreign source");
+                    data.setData("isLaunching", "foreign-lock");
+                    data.setData("launchState", "FOREIGN_RESERVED");
+                    Skull foreign = (Skull) activeRocket.getState();
+                    foreign.getPersistentDataContainer().set(key("foreign_source"), PersistentDataType.LONG, 9007199254741999L);
+                    if (!foreign.update()) throw new AssertionError("Foreign skull state not installed");
+                    foreignSourceData = Map.copyOf(data.getAllData());
+                    try { foreignSourcePdc = Base64.getEncoder().encodeToString(((Skull) activeRocket.getState()).getPersistentDataContainer().serializeToBytes()); }
+                    catch (java.io.IOException failure) { throw new IllegalStateException(failure); }
+                }
+                case "destination_slot_replaced" -> ((Chest) activeDestination.getState()).getBlockInventory().setItem(8, replacement.clone());
+                case "destination_block_replaced" -> activeDestination.setType(Material.OBSIDIAN, false);
+                case "destination_chest_replaced" -> {
+                    activeDestination.setType(Material.AIR, false);
+                    activeDestination.setType(Material.CHEST, false);
+                    ((Chest) activeDestination.getState()).getBlockInventory().setItem(0, replacement.clone());
+                }
+                case "pad_replaced" -> activePad.setType(Material.OBSIDIAN, false);
+                case "cargo_replaced" -> activeMenu.replaceExistingItem(35, replacement.clone());
+                default -> { }
+            }
+        }
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("index", spawnCount);
+        row.put("cancelled", event.isCancelled());
+        row.put("entity", entity(event.getEntity()));
+        row.put("beforeFault", beforeFault);
+        events.add(row);
+        seenEntities.add(event.getEntity());
+        spawnEvents.add(event);
+    }
+
+    private void runCases() {
+        try {
+            if (!Bukkit.isPrimaryThread()) throw new AssertionError("Native owner thread required");
+            Slimefun.getTickerTask().halt();
+            Plugin addon = Bukkit.getPluginManager().getPlugin("Galactifun");
+            if (addon == null || !addon.isEnabled()) throw new AssertionError("Galactifun unavailable");
+            Map<String, Object> environment = new LinkedHashMap<>();
+            environment.put("paper", Bukkit.getVersion());
+            environment.put("java", System.getProperty("java.version"));
+            environment.put("addon", binary(addon));
+            environment.put("core", binary(Slimefun.instance()));
+            environment.put("ownerThread", Bukkit.isPrimaryThread());
+            environment.put("scope", "Actual registered Rocket.finishLaunch; native blocks, menus, stacks, entities and cancellable spawn events. Synthetic Player actor only; no connected/chat/countdown/teleport claim.");
+            write("environment.json", environment);
+            World world = Bukkit.getWorlds().get(0);
+            List<String> cases = System.getProperty("galactifun.overflow.mode", "fixed").equals("baseline")
+                    ? List.of("success", "cancel_first", "cancel_later")
+                    : List.of("success", "cancel_first", "cancel_later", "late_cancel", "late_uncancel",
+                            "writer_before", "writer_after", "returned_foreign", "transformed", "disappeared_admitted",
+                            "source_replaced", "destination_slot_replaced", "destination_block_replaced",
+                            "destination_chest_replaced", "pad_replaced", "cargo_replaced", "source_before",
+                            "source_after", "source_data_after", "fresh_wrapper");
+            int index = 0;
+            for (String name : cases) runCase(addon, world, name,
+                    name.equals("cancel_later") ? 2 : name.equals("cancel_first") || name.equals("late_uncancel") ? 1 : 0, index++);
+            getLogger().info("NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=" + cases.size() + " actualFinishLaunch=true");
+        } catch (Throwable failure) {
+            getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
+        }
+    }
+
+    private void runCase(Plugin addon, World world, String name, int cancelled, int index) throws Exception {
+        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+        SlimefunItem padItem = SlimefunItem.getById("LAUNCH_PAD_CORE");
+        SlimefunItem rocketItem = SlimefunItem.getById("ROCKET_TIER_THREE");
+        if (padItem == null || rocketItem == null) throw new AssertionError("Registered fixture items absent");
+        Location origin = new Location(world, 2048 + 64 * index, 80, 256);
+        origin.getChunk().addPluginChunkTicket(this);
+        controller.getChunkData(origin.getChunk());
+        Block pad = origin.getBlock();
+        pad.setType(padItem.getItem().getType(), false);
+        var menu = controller.createBlock(origin, padItem.getId()).getBlockMenu();
+        if (menu == null) throw new AssertionError("Native pad menu absent");
+        List<ItemStack> cargo = new ArrayList<>();
+        for (int slot = 0; slot < 36; slot++) {
+            final int id = slot;
+            ItemStack stack = new ItemStack(Material.DIAMOND, 2 + slot);
+            stack.editMeta(meta -> {
+                meta.getPersistentDataContainer().set(key("case"), PersistentDataType.STRING, name);
+                meta.getPersistentDataContainer().set(key("slot"), PersistentDataType.INTEGER, id);
+                meta.getPersistentDataContainer().set(key("ledger"), PersistentDataType.LONG, 9007199254741111L + id);
+                meta.getPersistentDataContainer().set(key("bytes"), PersistentDataType.BYTE_ARRAY,
+                        new byte[] {(byte) 255, 0, (byte) id, (byte) 128});
+            });
+            cargo.add(stack.clone());
+            menu.replaceExistingItem(slot, stack);
+        }
+        ItemStack physicalFuel = new ItemStack(Material.LAVA_BUCKET);
+        menu.replaceExistingItem(49, physicalFuel.clone());
+        Block rocket = pad.getRelative(BlockFace.UP);
+        rocket.setType(rocketItem.getItem().getType(), false);
+        var rocketData = controller.createBlock(rocket.getLocation(), rocketItem.getId());
+        rocketData.setData("fuel", "8");
+        rocketData.setData("fuelType", "ATMOSPHERIC_GAS_HYDROGEN");
+        rocketData.setData("isLaunching", "true");
+        rocketData.setData("launchState", "LAUNCHING");
+        rocketData.setData("unknown-owner-note", "preserve " + name);
+        Skull skull = (Skull) rocket.getState();
+        var profile = rocketItem.getItem().getData(DataComponentTypes.PROFILE);
+        if (profile == null) throw new AssertionError("Registered rocket profile absent");
+        skull.setProfile(profile);
+        skull.getPersistentDataContainer().set(key("source"), PersistentDataType.STRING, "source " + name);
+        if (!skull.update()) throw new AssertionError("Native skull PDC seed failed");
+        Block destination = pad.getRelative(BlockFace.EAST, 16);
+        destination.getChunk().addPluginChunkTicket(this);
+        destination.setType(Material.CHEST, false);
+        var inventory = ((Chest) destination.getState()).getBlockInventory();
+        inventory.clear();
+        ItemStack foreignStack = new ItemStack(Material.GOLD_INGOT, 4);
+        foreignStack.editMeta(meta -> meta.getPersistentDataContainer().set(key("foreign"), PersistentDataType.STRING, name));
+        Item foreignEntity = world.dropItem(destination.getLocation().add(0.5, 2, 0.5), foreignStack.clone());
+        if (!foreignEntity.isValid()) throw new AssertionError("Foreign entity control not admitted");
+        Block recoveryBlock = destination.getRelative(BlockFace.SOUTH, 3);
+        recoveryBlock.setType(Material.CHEST, false);
+        recovery = ((Chest) recoveryBlock.getState()).getBlockInventory();
+        recovery.clear();
+        replacement = new ItemStack(Material.EMERALD, 3);
+        replacement.editMeta(meta -> meta.getPersistentDataContainer().set(key("replacement"), PersistentDataType.STRING, name));
+        activeRocket = rocket;
+        activePad = pad;
+        activeDestination = destination;
+        activeMenu = menu;
+        foreignControl = foreignEntity;
+        foreignSourceData = null;
+        foreignSourcePdc = null;
+        writerCalls = 0;
+        sourceWrites = 0;
+
+        ClassLoader loader = addon.getClass().getClassLoader();
+        Class<?> rocketClass = loader.loadClass("io.github.addoncommunity.galactifun.api.items.Rocket");
+        Class<?> reservationClass = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketLaunchRegistry$Reservation");
+        Class<?> registryClass = reservationClass.getEnclosingClass();
+        Class<?> fuelClass = loader.loadClass("io.github.addoncommunity.galactifun.api.items.Rocket$LaunchFuel");
+        Class<?> planetaryClass = loader.loadClass("io.github.addoncommunity.galactifun.api.worlds.PlanetaryWorld");
+        UUID actorId = UUID.nameUUIDFromBytes(("galactifun-overflow-" + name).getBytes(StandardCharsets.UTF_8));
+        Player actor = actor(actorId, world, origin);
+        var keyMethod = rocketClass.getDeclaredMethod("rocketKey", Block.class);
+        keyMethod.setAccessible(true);
+        String reservationKey = (String) keyMethod.invoke(null, rocket);
+        Object reserved = ((java.util.Optional<?>) registryClass.getMethod("reserveAttempt", String.class, UUID.class)
+                .invoke(null, reservationKey, actorId)).orElseThrow();
+        Object attempt = ((java.util.Optional<?>) registryClass.getMethod("advanceAttempt", String.class, reservationClass)
+                .invoke(null, reservationKey, reserved)).orElseThrow();
+        var constructor = fuelClass.getDeclaredConstructor(String.class, int.class, int.class);
+        constructor.setAccessible(true);
+        Object plan = constructor.newInstance("ATMOSPHERIC_GAS_HYDROGEN", 8, 3);
+        Object manager = addon.getClass().getMethod("worldManager").invoke(null);
+        Object planet = manager.getClass().getMethod("getWorld", World.class).invoke(manager, world);
+        if (planet == null) throw new AssertionError("Main world planetary mapping absent");
+        var finish = rocketClass.getDeclaredMethod("finishLaunch", Player.class, Block.class, fuelClass,
+                planetaryClass, Block.class, reservationClass);
+        finish.setAccessible(true);
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("case", name);
+        row.put("cancelAt", cancelled);
+        row.put("sourceDataBefore", Map.copyOf(rocketData.getAllData()));
+        row.put("skullPdcBefore", Base64.getEncoder().encodeToString(((Skull) rocket.getState()).getPersistentDataContainer().serializeToBytes()));
+        row.put("skullProfileBefore", profile((Skull) rocket.getState()));
+        row.put("sourceBlockDataBefore", rocket.getBlockData().getAsString());
+        row.put("cargoBefore", cargo.stream().map(NativeRocketOverflowProbe::stack).toList());
+        List<ItemStack> expectedDelivery = new ArrayList<>();
+        expectedDelivery.add(SlimefunItem.getById("ATMOSPHERIC_GAS_HYDROGEN").getItem().asQuantity(5));
+        expectedDelivery.add(rocketItem.getItem().clone());
+        expectedDelivery.addAll(cargo);
+        row.put("expectedDelivery", expectedDelivery.stream().map(NativeRocketOverflowProbe::stack).toList());
+        row.put("physicalFuelBefore", stack(physicalFuel));
+        row.put("destinationBefore", stacks(inventory.getStorageContents()));
+        row.put("foreignBefore", entity(foreignEntity));
+        row.put("replacement", stack(replacement));
+        row.put("padTypeBefore", pad.getType().name());
+        Inventory freshWrapper = ((Chest) destination.getState()).getBlockInventory();
+        row.put("freshWrapperSameObject", inventory == freshWrapper);
+        row.put("freshWrapperSameBackend", inventory.equals(freshWrapper));
+        row.put("cargoCapacity", 36);
+        row.put("destinationCapacity", inventory.getSize());
+        activeCase = name;
+        cancelAt = cancelled;
+        spawnCount = 0;
+        events.clear();
+        seenEntities.clear();
+        spawnEvents.clear();
+        destinationSpawnEvents.clear();
+        Throwable invocationFailure = null;
+        getLogger().info("NATIVE_OVERFLOW_CASE_BEGIN " + name);
+        try { finish.invoke(rocketItem, actor, sourceWrapper(rocket, name), plan, planet, destinationWrapper(destination, world, name), attempt); }
+        catch (java.lang.reflect.InvocationTargetException failure) { invocationFailure = failure.getCause(); }
+        finally {
+            activeCase = null;
+            if (lateListener != null) {
+                HandlerList.unregisterAll(lateListener);
+                lateListener = null;
+            }
+        }
+        row.put("invocationFailure", invocationFailure == null ? null : invocationFailure.toString());
+        row.put("events", new ArrayList<>(events));
+        row.put("spawnAttempts", spawnCount);
+        row.put("writerCalls", writerCalls);
+        row.put("sourceWrites", sourceWrites);
+        row.put("finalEvents", spawnEvents.stream().map(event -> Map.of("uuid", event.getEntity().getUniqueId().toString(), "cancelled", event.isCancelled())).toList());
+        row.put("destinationSpawnEvents", new ArrayList<>(destinationSpawnEvents));
+        row.put("seenEntitiesAfter", seenEntities.stream().map(NativeRocketOverflowProbe::entity).toList());
+        row.put("sourceTypeAfter", rocket.getType().name());
+        var afterData = controller.getBlockData(rocket.getLocation());
+        row.put("sourceIdAfter", afterData == null ? null : afterData.getSfId());
+        row.put("sourceDataAfter", afterData == null ? null : Map.copyOf(afterData.getAllData()));
+        row.put("foreignSourceData", foreignSourceData);
+        row.put("foreignSourcePdc", foreignSourcePdc);
+        row.put("skullPdcAfter", rocket.getState() instanceof Skull after
+                ? Base64.getEncoder().encodeToString(after.getPersistentDataContainer().serializeToBytes()) : null);
+        row.put("skullProfileAfter", rocket.getState() instanceof Skull after ? profile(after) : null);
+        row.put("sourceBlockDataAfter", rocket.getBlockData().getAsString());
+        row.put("cargoAfter", java.util.stream.IntStream.range(0, 36).mapToObj(menu::getItemInSlot).map(NativeRocketOverflowProbe::stack).toList());
+        row.put("physicalFuelAfter", stack(menu.getItemInSlot(49)));
+        row.put("destinationAfter", stacks(inventory.getStorageContents()));
+        row.put("destinationTypeAfter", destination.getType().name());
+        row.put("actualDestinationAfter", destination.getState() instanceof Chest actual ? stacks(actual.getBlockInventory().getStorageContents()) : null);
+        row.put("destinationBackendStillSame", destination.getState() instanceof Chest actual && actual.getBlockInventory().equals(inventory));
+        row.put("padTypeAfter", pad.getType().name());
+        row.put("recoveryAfter", stacks(recovery.getStorageContents()));
+        row.put("foreignAfter", entity(foreignEntity));
+        row.put("liveItemsAfter", world.getEntitiesByClass(Item.class).stream().filter(item -> {
+            String marker = item.getItemStack().getItemMeta().getPersistentDataContainer().get(key("case"), PersistentDataType.STRING);
+            return name.equals(marker);
+        }).map(NativeRocketOverflowProbe::entity).toList());
+        row.put("localItemsAfter", world.getEntitiesByClass(Item.class).stream()
+                .filter(item -> item.getLocation().distanceSquared(destination.getLocation().add(0.5, 1, 0.5)) < 16)
+                .map(NativeRocketOverflowProbe::entity).toList());
+        row.put("lockedAfter", registryClass.getMethod("isLocked", String.class).invoke(null, reservationKey));
+        row.put("ownerThread", Bukkit.isPrimaryThread());
+        write(name + ".json", row);
+        if (invocationFailure != null) throw new IllegalStateException("Actual finishLaunch threw", invocationFailure);
+        getLogger().info("NATIVE_OVERFLOW_CASE_RECORDED " + name + " spawnAttempts=" + spawnCount);
+    }
+
+    private Block sourceWrapper(Block source, String name) {
+        if (!List.of("source_before", "source_after", "source_data_after").contains(name)) return source;
+        return (Block) Proxy.newProxyInstance(Block.class.getClassLoader(), new Class<?>[] {Block.class}, (proxy, method, arguments) -> {
+            if (method.getName().equals("setType") && arguments[0] == Material.AIR && sourceWrites++ == 0) {
+                if (!name.equals("source_before")) method.invoke(source, arguments);
+                if (name.equals("source_data_after")) Slimefun.getDatabaseManager().getBlockDataController().removeBlock(source.getLocation());
+                throw new IllegalStateException("native fixture: source writer " + name);
+            }
+            try { return method.invoke(source, arguments); }
+            catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+        });
+    }
+
+    private Block destinationWrapper(Block destination, World nativeWorld, String name) {
+        World writer = (World) Proxy.newProxyInstance(World.class.getClassLoader(), new Class<?>[] {World.class}, (proxy, method, arguments) -> {
+            if (method.getName().equals("dropItemNaturally")) {
+                writerCalls++;
+                if ((name.equals("late_cancel") || name.equals("late_uncancel")) && lateListener == null) {
+                    lateListener = new Listener() {};
+                    Bukkit.getPluginManager().registerEvent(ItemSpawnEvent.class, lateListener, EventPriority.MONITOR,
+                            (listener, event) -> {
+                                ItemSpawnEvent spawn = (ItemSpawnEvent) event;
+                                String marker = spawn.getEntity().getItemStack().getItemMeta().getPersistentDataContainer().get(key("case"), PersistentDataType.STRING);
+                                if (name.equals(marker) && spawnCount == 1) spawn.setCancelled(name.equals("late_cancel"));
+                            }, this, false);
+                }
+                if (writerCalls == 2 && name.equals("writer_before")) throw new IllegalStateException("native fixture: overflow writer before spawn");
+                Object result;
+                try { result = method.invoke(nativeWorld, arguments); }
+                catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+                if (writerCalls == 2 && name.equals("writer_after")) throw new IllegalStateException("native fixture: overflow writer after spawn");
+                return writerCalls == 2 && name.equals("returned_foreign") ? foreignControl : result;
+            }
+            try { return method.invoke(nativeWorld, arguments); }
+            catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+        });
+        return (Block) Proxy.newProxyInstance(Block.class.getClassLoader(), new Class<?>[] {Block.class}, (proxy, method, arguments) -> {
+            if (method.getName().equals("getWorld")) return writer;
+            if (method.getName().equals("getLocation") && (arguments == null || arguments.length == 0)) {
+                Location location = destination.getLocation();
+                location.setWorld(writer);
+                return location;
+            }
+            try { return method.invoke(destination, arguments); }
+            catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+        });
+    }
+
+    private Player actor(UUID id, World world, Location location) {
+        return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[] {Player.class}, (proxy, method, arguments) -> {
+            return switch (method.getName()) {
+                case "getUniqueId" -> id;
+                case "getName" -> "OverflowProbe";
+                case "getWorld" -> world;
+                case "getLocation" -> location.clone();
+                case "getServer" -> Bukkit.getServer();
+                case "isOnline", "isOp", "hasPermission", "isPermissionSet" -> true;
+                case "toString" -> "SyntheticOverflowActor[" + id + "]";
+                case "hashCode" -> id.hashCode();
+                case "equals" -> proxy == arguments[0];
+                default -> {
+                    if (method.getReturnType() == void.class) yield null;
+                    throw new UnsupportedOperationException("Synthetic actor does not implement " + method);
+                }
+            };
+        });
+    }
+
+    private static Map<String, Object> stack(ItemStack item) {
+        if (item == null || item.getType().isAir() || item.getAmount() == 0) return null;
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("type", item.getType().name());
+        row.put("amount", item.getAmount());
+        row.put("bytes", Base64.getEncoder().encodeToString(item.serializeAsBytes()));
+        row.put("unitBytes", Base64.getEncoder().encodeToString(item.asQuantity(1).serializeAsBytes()));
+        return row;
+    }
+
+    private static Map<String, Object> profile(Skull skull) {
+        if (skull.getProfile() == null) return null;
+        ItemStack image = new ItemStack(Material.PLAYER_HEAD);
+        image.setData(DataComponentTypes.PROFILE, skull.getProfile());
+        return stack(image);
+    }
+
+    private static List<Map<String, Object>> stacks(ItemStack[] values) {
+        return Arrays.stream(values).map(NativeRocketOverflowProbe::stack).toList();
+    }
+
+    private static Map<String, Object> entity(Item item) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("uuid", item.getUniqueId().toString());
+        row.put("valid", item.isValid());
+        row.put("dead", item.isDead());
+        row.put("world", item.getWorld().getUID().toString());
+        row.put("x", item.getLocation().getX());
+        row.put("y", item.getLocation().getY());
+        row.put("z", item.getLocation().getZ());
+        row.put("stack", stack(item.getItemStack()));
+        return row;
+    }
+
+    private static Map<String, Object> binary(Plugin plugin) throws Exception {
+        Path path = Path.of(plugin.getClass().getProtectionDomain().getCodeSource().getLocation().toURI());
+        return Map.of("name", plugin.getName(), "version", plugin.getPluginMeta().getVersion(), "path", path.toString(),
+                "sha256", java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path))));
+    }
+
+    private void write(String name, Object value) throws Exception {
+        getDataFolder().mkdirs();
+        Files.writeString(getDataFolder().toPath().resolve(name), new GsonBuilder().serializeNulls().setPrettyPrinting().create().toJson(value) + "\n");
+    }
+}

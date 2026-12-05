@@ -217,12 +217,17 @@ public final class LaunchPadCore extends TickingMenuBlock {
     public static final class CargoSnapshot {
         private final Block pad;
         private final BlockMenu menu;
+        private final org.bukkit.block.data.BlockData padState;
+        private final String padId;
         private final Map<Integer, ItemStack> before = new LinkedHashMap<>();
         private boolean debitAttempted;
 
         private CargoSnapshot(Block pad, BlockMenu menu) {
             this.pad = pad;
             this.menu = menu;
+            padState = pad.getBlockData().clone();
+            var data = SFStorage.data(pad.getLocation());
+            padId = data == null ? null : data.getSfId();
             if (menu != null) {
                 for (int slot : CARGO_SLOTS) {
                     ItemStack item = menu.getItemInSlot(slot);
@@ -249,10 +254,28 @@ public final class LaunchPadCore extends TickingMenuBlock {
             debitVisibleCargo(menu::getItemInSlot, (slot, item) -> menu.replaceExistingItem(slot, item));
         }
 
+        /** Recheck ownership and all physical cargo slots after synchronous external callbacks. */
+        public boolean matchesDebited() {
+            if (!samePad()) return false;
+            if (menu == null) return true;
+            if (!debitAttempted) return false;
+            for (int slot : CARGO_SLOTS) {
+                if (!emptyCargo(menu.getItemInSlot(slot))) return false;
+            }
+            return true;
+        }
+
+        private boolean samePad() {
+            var data = SFStorage.data(pad.getLocation());
+            return padState.equals(pad.getBlockData())
+                    && Objects.equals(padId, data == null ? null : data.getSfId())
+                    && SFStorage.menu(pad) == menu;
+        }
+
         /** Never overwrite a foreign stack or a replacement pad/menu. */
         public boolean restore() {
             if (!debitAttempted || menu == null) return true;
-            if (SFStorage.menu(pad) != menu) return false;
+            if (!samePad()) return false;
             boolean restored = true;
             for (var entry : before.entrySet()) {
                 try {

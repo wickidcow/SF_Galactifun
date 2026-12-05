@@ -1,49 +1,79 @@
 package io.github.addoncommunity.galactifun.util;
 
 import io.github.addoncommunity.galactifun.base.items.LaunchPadCore;
+import io.github.addoncommunity.galactifun.Galactifun;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.UUID;
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.Chest;
 import org.bukkit.block.Skull;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.entity.Item;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.Listener;
+import org.bukkit.event.entity.ItemSpawnEvent;
 
 /**
- * Bounded synchronous Paper inventory transaction. No world drops, teleport callbacks, or
- * player events occur here. This is not a persistent journal or a Folia cross-region transaction.
+ * Bounded synchronous Paper delivery. The launch entry point also observes native overflow
+ * admission and conditionally removes its own emitted entities on failure. Arbitrary listener
+ * side effects, teleportation, persistent recovery and Folia cross-region atomicity are excluded.
  */
 public final class RocketCargoTransfer {
     private RocketCargoTransfer() {}
 
     /** Returns ordinary capacity leftovers only after source removal and destination commit. */
     public static List<ItemStack> transfer(Block rocket, Inventory destination, List<ItemStack> retainedPayload) {
+        return transferPrepared(rocket, destination, retainedPayload, null, null);
+    }
+
+    /** Preserves overflow gameplay while guarding native admission before source removal. */
+    public static void transferWithDrops(Block rocket, Block landingBlock, Inventory destination,
+                                         List<ItemStack> retainedPayload) {
+        transferPrepared(rocket, destination, retainedPayload, landingBlock,
+                landingBlock.getLocation().add(0.5, 1, 0.5));
+    }
+
+    private static List<ItemStack> transferPrepared(Block rocket, Inventory destination, List<ItemStack> retainedPayload,
+                                                    Block landingBlock, Location dropLocation) {
+        SourceSnapshot source;
+        LaunchPadCore.CargoSnapshot cargo;
+        LandingPlan landing;
+        DropPlan drops;
         try {
-            return transferPrepared(rocket, destination, retainedPayload);
-        } catch (TransferException failure) {
-            throw failure;
+            source = new SourceSnapshot(rocket);
+            cargo = LaunchPadCore.snapshotVisibleCargo(rocket);
+            List<ItemStack> delivery = new ArrayList<>();
+            retainedPayload.forEach(item -> delivery.add(item.clone()));
+            delivery.addAll(cargo.items());
+            landing = new LandingPlan(destination, delivery, landingBlock);
+            drops = dropLocation == null ? null : new DropPlan(dropLocation, landing.leftovers);
         } catch (RuntimeException preparationFailure) {
             // All constructors/preparation precede the guarded first physical mutation.
             throw new TransferException(preparationFailure, true);
         }
-    }
-
-    private static List<ItemStack> transferPrepared(Block rocket, Inventory destination, List<ItemStack> retainedPayload) {
-        SourceSnapshot source = new SourceSnapshot(rocket);
-        var cargo = LaunchPadCore.snapshotVisibleCargo(rocket);
-        List<ItemStack> delivery = new ArrayList<>();
-        retainedPayload.forEach(item -> delivery.add(item.clone()));
-        delivery.addAll(cargo.items());
-        LandingPlan landing = new LandingPlan(destination, delivery);
         boolean removingSource = false;
         try {
             if (!source.matches()) throw new IllegalStateException("Rocket changed after launch preparation");
             cargo.debit();
             landing.apply();
+            if (drops != null) {
+                drops.apply();
+                landing.verifyAfter();
+                if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during overflow delivery");
+                drops.verifyAdmitted();
+            }
             if (!source.matches()) throw new IllegalStateException("Rocket changed during destination insertion");
             removingSource = true;
             rocket.setType(Material.AIR);
@@ -54,13 +84,29 @@ public final class RocketCargoTransfer {
             if (!rocket.getType().isAir() || SFStorage.hasData(rocket)) {
                 throw new IllegalStateException("Rocket source was not removed");
             }
+            if (drops != null) {
+                landing.verifyAfter();
+                if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during source removal");
+                drops.verifyAdmitted();
+            }
             return landing.leftovers;
         } catch (RuntimeException failure) {
-            boolean restored = landing.rollback(failure);
+            boolean dropsRestored = drops == null || drops.rollback(failure);
+            boolean restored = landing.rollback(failure) && dropsRestored;
             // Restoring source while a destination write is unaccounted for can duplicate cargo.
             // Keep the launch locked for operator inspection if any rollback is uncertain.
             if (restored) {
                 if (removingSource) restored = source.restore(failure);
+                if (restored && drops != null) {
+                    try {
+                        // A foreign replacement must not reach finishLaunch's releaseLaunch,
+                        // which clears the original attempt's persisted launch flags.
+                        restored = source.matches();
+                    } catch (RuntimeException verificationFailure) {
+                        failure.addSuppressed(verificationFailure);
+                        restored = false;
+                    }
+                }
                 if (restored) {
                     try {
                         restored = cargo.restore();
@@ -71,6 +117,8 @@ public final class RocketCargoTransfer {
                 }
             }
             throw new TransferException(failure, restored);
+        } finally {
+            if (drops != null) drops.close();
         }
     }
 
@@ -89,13 +137,22 @@ public final class RocketCargoTransfer {
 
     private static final class LandingPlan {
         private final Inventory destination;
+        private final Block block;
+        private final org.bukkit.block.data.BlockData blockState;
         private final ItemStack[] before;
         private final ItemStack[] after;
         private final List<ItemStack> leftovers = new ArrayList<>();
         private final List<Integer> attempted = new ArrayList<>();
 
         private LandingPlan(Inventory destination, List<ItemStack> delivery) {
+            this(destination, delivery, null);
+        }
+
+        private LandingPlan(Inventory destination, List<ItemStack> delivery, Block block) {
             this.destination = destination;
+            this.block = block;
+            blockState = block == null ? null : block.getBlockData().clone();
+            if (!attached()) throw new IllegalStateException("Landing chest changed before preparation");
             before = copy(destination.getStorageContents());
             if (before.length == 0 || before.length > 54 || before.length % 9 != 0) {
                 throw new IllegalStateException("Unsupported rocket landing inventory");
@@ -111,6 +168,7 @@ public final class RocketCargoTransfer {
         }
 
         private void apply() {
+            if (!attached()) throw new IllegalStateException("Landing chest changed after preparation");
             for (int slot = 0; slot < before.length; slot++) {
                 if (!same(before[slot], destination.getItem(slot))) {
                     throw new IllegalStateException("Landing inventory changed after preparation");
@@ -118,7 +176,7 @@ public final class RocketCargoTransfer {
             }
             for (int slot = 0; slot < before.length; slot++) {
                 if (same(before[slot], after[slot])) continue;
-                if (!same(before[slot], destination.getItem(slot))) {
+                if (!attached() || !same(before[slot], destination.getItem(slot))) {
                     throw new IllegalStateException("Landing slot changed before insertion");
                 }
                 // Record before writing because an inventory writer may fail after changing the slot.
@@ -128,6 +186,11 @@ public final class RocketCargoTransfer {
                     throw new IllegalStateException("Landing inventory did not accept exact cargo");
                 }
             }
+            verifyAfter();
+        }
+
+        private void verifyAfter() {
+            if (!attached()) throw new IllegalStateException("Landing chest was detached or replaced");
             for (int slot = 0; slot < after.length; slot++) {
                 if (!same(after[slot], destination.getItem(slot))) {
                     throw new IllegalStateException("Landing inventory changed during insertion");
@@ -135,10 +198,24 @@ public final class RocketCargoTransfer {
             }
         }
 
+        private boolean attached() {
+            if (block == null) return true; // Preserve the existing inventory-only transfer API.
+            return block.getType() == Material.CHEST && blockState.equals(block.getBlockData())
+                    && block.getState() instanceof Chest chest && chest.isPlaced()
+                    && chest.getBlockInventory().equals(destination);
+        }
+
         private boolean rollback(RuntimeException failure) {
+            try {
+                if (!attached()) return false;
+            } catch (RuntimeException ownershipFailure) {
+                failure.addSuppressed(ownershipFailure);
+                return false;
+            }
             boolean restored = true;
             for (int slot : attempted.reversed()) {
                 try {
+                    if (!attached()) return false;
                     ItemStack current = destination.getItem(slot);
                     if (same(before[slot], current)) continue;
                     if (!same(after[slot], current)) {
@@ -153,6 +230,7 @@ public final class RocketCargoTransfer {
             }
             for (int slot = 0; slot < before.length; slot++) {
                 try {
+                    if (!attached()) return false;
                     if (!same(before[slot], destination.getItem(slot))) restored = false;
                 } catch (RuntimeException verificationFailure) {
                     failure.addSuppressed(verificationFailure);
@@ -160,6 +238,115 @@ public final class RocketCargoTransfer {
                 }
             }
             return restored;
+        }
+    }
+
+    private static final class DropPlan implements Listener {
+        private final Location location;
+        private final List<Drop> planned;
+        private final Map<UUID, Drop> captured = new LinkedHashMap<>();
+
+        private DropPlan(Location location, List<ItemStack> leftovers) {
+            this.location = location.clone();
+            planned = leftovers.stream().map(Drop::new).toList();
+            if (!planned.isEmpty()) Bukkit.getPluginManager().registerEvents(this, Galactifun.instance());
+        }
+
+        @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
+        public void onSpawn(ItemSpawnEvent event) {
+            Drop drop = captured.get(event.getEntity().getUniqueId());
+            if (drop != null && drop.item == event.getEntity()) {
+                // Keep the event itself: a later listener can still change cancellation.
+                drop.event = event;
+            }
+        }
+
+        private void apply() {
+            for (Drop drop : planned) {
+                drop.started = true;
+                Item returned = location.getWorld().dropItemNaturally(location.clone(), drop.expected.clone(), item -> {
+                    if (drop.item != null) {
+                        drop.uncertain = true;
+                        throw new IllegalStateException("Native overflow capture occurred more than once");
+                    }
+                    drop.item = item;
+                    drop.world = item.getWorld();
+                    drop.id = item.getUniqueId();
+                    captured.put(drop.id, drop);
+                });
+                if (returned != drop.item || drop.item == null
+                        || !location.getWorld().getUID().equals(drop.world.getUID())) {
+                    drop.uncertain = true;
+                    throw new IllegalStateException("Native overflow writer returned a different item");
+                }
+                drop.verifyAdmitted();
+                drop.admitted = true;
+            }
+        }
+
+        private void verifyAdmitted() {
+            for (Drop drop : planned) drop.verifyAdmitted();
+        }
+
+        private boolean rollback(RuntimeException failure) {
+            boolean restored = true;
+            for (Drop drop : planned.reversed()) {
+                try {
+                    if (!drop.rollback()) restored = false;
+                } catch (RuntimeException rollbackFailure) {
+                    failure.addSuppressed(rollbackFailure);
+                    restored = false;
+                }
+            }
+            return restored;
+        }
+
+        private void close() {
+            HandlerList.unregisterAll(this);
+        }
+    }
+
+    private static final class Drop {
+        private final ItemStack expected;
+        private Item item;
+        private World world;
+        private UUID id;
+        private ItemSpawnEvent event;
+        private boolean started;
+        private boolean admitted;
+        private boolean uncertain;
+
+        private Drop(ItemStack expected) {
+            this.expected = expected.clone();
+        }
+
+        private boolean liveExact() {
+            return item != null && id.equals(item.getUniqueId()) && world.getUID().equals(item.getWorld().getUID())
+                    && item.isValid() && !item.isDead() && world.getEntity(id) == item
+                    && same(expected, item.getItemStack());
+        }
+
+        private void verifyAdmitted() {
+            if (event == null || event.isCancelled() || !liveExact() || uncertain) {
+                throw new IllegalStateException("Native overflow item was not admitted exactly");
+            }
+        }
+
+        private boolean absent() {
+            return !item.isValid() && world.getEntity(id) == null;
+        }
+
+        private boolean rollback() {
+            if (!started) return true;
+            if (item == null) return !uncertain; // Native pre-spawn consumer was never reached.
+            if (liveExact()) {
+                item.remove();
+                return absent() && item.isDead() && !uncertain;
+            }
+            // Only a never-admitted native rejection is safely absent. A formerly admitted
+            // item can have been delivered elsewhere; never recreate its source copy.
+            return !uncertain && !admitted && absent()
+                    && (event == null || event.isCancelled());
         }
     }
 
