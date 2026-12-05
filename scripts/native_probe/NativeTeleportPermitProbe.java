@@ -1,0 +1,246 @@
+package test.galactifun;
+
+import io.github.addoncommunity.galactifun.base.BaseUniverse;
+import io.github.addoncommunity.galactifun.util.TeleportAccess;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import java.util.logging.Level;
+import org.bukkit.Bukkit;
+import org.bukkit.GameMode;
+import org.bukkit.Location;
+import org.bukkit.NamespacedKey;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
+
+/** Disposable connected-player fixture; exercises actual Paper teleport events, not a proxy Player. */
+public final class NativeTeleportPermitProbe extends JavaPlugin implements Listener {
+    private static final String NAME = "GfPermitProbe";
+    private static final NamespacedKey OLD = new NamespacedKey("galactifun", "can_tp_alien_world");
+    private final int boot = Integer.getInteger("galactifun.teleport.probe.boot", 0);
+    private final List<Receipt> events = new ArrayList<>();
+    private NamespacedKey sentinel;
+    private Player firstSession;
+    private UUID playerId;
+    private CompletableFuture<Boolean> abandoned;
+    private boolean reconnectRequested;
+    private boolean quitObserved;
+    private boolean cancelNext;
+    private boolean finished;
+    private boolean failed;
+
+    private record Receipt(Location to, boolean cancelled) {}
+
+    @Override
+    public void onEnable() {
+        if (boot != 1 && boot != 2) throw new IllegalStateException("Invalid disposable probe boot");
+        sentinel = new NamespacedKey(this, "historical_sentinel");
+        Bukkit.getPluginManager().registerEvents(this, this);
+        getLogger().info("NATIVE_TELEPORT_READY boot=" + boot);
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) throw new AssertionError(message);
+    }
+
+    private void checked(Runnable operation) {
+        if (failed) return;
+        try {
+            require(Bukkit.isPrimaryThread(), "Expected native main thread");
+            operation.run();
+        } catch (Throwable failure) {
+            failed = true;
+            getLogger().log(Level.SEVERE, "NATIVE_TELEPORT_FAIL", failure);
+        }
+    }
+
+    private void marker(String name) {
+        getLogger().info("NATIVE_TELEPORT_CASE " + name);
+    }
+
+    private boolean isProbe(Player player) {
+        return NAME.equals(player.getName());
+    }
+
+    private boolean crossWorld(PlayerTeleportEvent event) {
+        return isProbe(event.getPlayer()) && event.getTo() != null
+                && event.getFrom().getWorld() != event.getTo().getWorld();
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void cancelControl(PlayerTeleportEvent event) {
+        if (cancelNext && crossWorld(event)) {
+            cancelNext = false;
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void observe(PlayerTeleportEvent event) {
+        if (crossWorld(event)) events.add(new Receipt(event.getTo().clone(), event.isCancelled()));
+    }
+
+    @EventHandler
+    public void joined(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        if (!isProbe(player)) return;
+        Bukkit.getScheduler().runTaskLater(this, () -> checked(() -> start(player)), 20L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void quit(PlayerQuitEvent event) {
+        Player player = event.getPlayer();
+        if (!isProbe(player) || !reconnectRequested || quitObserved || finished) return;
+        checked(() -> {
+            require(player == firstSession && abandoned != null && !abandoned.isDone(),
+                    "Expected original session with pending test future");
+            require(!TeleportAccess.consume(player, moon()), "Quit retained travel permission");
+            quitObserved = true;
+            marker("quit_clears_pending");
+            getLogger().info("NATIVE_TELEPORT_QUIT_OBSERVED");
+        });
+    }
+
+    private Location earth() {
+        return BaseUniverse.EARTH.world().getSpawnLocation().clone();
+    }
+
+    private Location moon() {
+        return BaseUniverse.THE_MOON.world().getSpawnLocation().clone();
+    }
+
+    private void historical(Player player) {
+        var data = player.getPersistentDataContainer();
+        require(Byte.valueOf((byte) 1).equals(data.get(OLD, PersistentDataType.BYTE)),
+                "Historical permission marker changed or disappeared");
+        require("keep-original".equals(data.get(sentinel, PersistentDataType.STRING)),
+                "Unrelated player marker changed");
+    }
+
+    private void start(Player player) {
+        require(!finished && player.isOnline() && !player.isOp()
+                && !player.hasPermission("galactifun.admin"), "Connected non-admin player required");
+        require(player.getWorld() == earth().getWorld() && moon().getWorld() != earth().getWorld(),
+                "Registered Earth and Moon must be distinct and player must start on Earth");
+        player.setGameMode(GameMode.CREATIVE);
+        player.setAllowFlight(true);
+        player.setFlying(true);
+        if (boot == 2) {
+            historical(player);
+            marker("restart_historical_marker");
+            travel(player, moon(), false, () -> player.teleportAsync(moon()), "restart_direct_denied",
+                    () -> authorizedReturn(player, "restart_authorized", "restart_return", () -> finish(player)));
+            return;
+        }
+        if (reconnectRequested) {
+            require(quitObserved && player != firstSession && player.getUniqueId().equals(playerId),
+                    "Expected real reconnect of same UUID with new session");
+            historical(player);
+            travel(player, moon(), true, () -> TeleportAccess.teleport(player, moon(), true, target -> {
+                abandoned.complete(false);
+                return player.teleportAsync(target);
+            }), "reconnect_old_completion", () -> returnEarth(player, "reconnect_return",
+                    () -> travel(player, moon(), false, () -> player.teleportAsync(moon()),
+                            "reconnect_direct_denied", () -> finish(player))));
+            return;
+        }
+        firstSession = player;
+        playerId = player.getUniqueId();
+        player.getPersistentDataContainer().set(OLD, PersistentDataType.BYTE, (byte) 1);
+        player.getPersistentDataContainer().set(sentinel, PersistentDataType.STRING, "keep-original");
+        historical(player);
+        travel(player, moon(), false, () -> player.teleportAsync(moon()), "historical_marker_denied",
+                () -> submissionFailure(player));
+    }
+
+    private void submissionFailure(Player player) {
+        var result = TeleportAccess.teleport(player, moon(), true, ignored -> {
+            throw new IllegalStateException("intentional fixture submission failure");
+        });
+        require(result.isCompletedExceptionally(), "Synchronous failure was not represented");
+        marker("submit_throw");
+        travel(player, moon(), false, () -> player.teleportAsync(moon()), "after_throw_denied",
+                () -> overlap(player));
+    }
+
+    private void overlap(Player player) {
+        var pending = new CompletableFuture<Boolean>();
+        var original = TeleportAccess.teleport(player, moon(), true, ignored -> pending);
+        var calls = new AtomicInteger();
+        var blocked = TeleportAccess.teleport(player, moon(), true, ignored -> {
+            calls.incrementAndGet();
+            return CompletableFuture.completedFuture(true);
+        });
+        require(blocked.isDone() && !blocked.join() && calls.get() == 0 && !original.isDone(),
+                "Overlapping submission reached its supplier");
+        pending.complete(false);
+        require(!original.join(), "Controlled pending operation changed outcome");
+        marker("overlap_rejected");
+        travel(player, moon().add(0, 1, 0), false,
+                () -> TeleportAccess.teleport(player, moon(), true, ignored -> player.teleportAsync(moon().add(0, 1, 0))),
+                "wrong_destination_denied", () -> cancelTravel(player));
+    }
+
+    private void cancelTravel(Player player) {
+        cancelNext = true;
+        travel(player, moon(), false, () -> TeleportAccess.teleport(player, moon(), true, player::teleportAsync),
+                "native_cancelled", () -> {
+                    require(!cancelNext, "Cancellation listener never ran");
+                    travel(player, moon(), false, () -> player.teleportAsync(moon()),
+                            "after_cancel_denied", () -> authorizedReturn(player, "authorized", "return_earth",
+                                    () -> {
+                                        abandoned = new CompletableFuture<>();
+                                        TeleportAccess.teleport(player, moon(), true, ignored -> abandoned);
+                                        reconnectRequested = true;
+                                        getLogger().info("NATIVE_TELEPORT_RECONNECT_REQUEST");
+                                    }));
+                });
+    }
+
+    private void authorizedReturn(Player player, String outward, String back, Runnable next) {
+        travel(player, moon(), true, () -> TeleportAccess.teleport(player, moon(), true, player::teleportAsync),
+                outward, () -> returnEarth(player, back, next));
+    }
+
+    private void returnEarth(Player player, String name, Runnable next) {
+        travel(player, earth(), true, () -> TeleportAccess.teleport(player, earth(), true, player::teleportAsync),
+                name, next);
+    }
+
+    private void travel(Player player, Location expected, boolean allowed,
+                        Supplier<CompletableFuture<Boolean>> submit, String name, Runnable next) {
+        int before = events.size();
+        var origin = player.getWorld();
+        submit.get().whenComplete((success, failure) -> Bukkit.getScheduler().runTask(this, () -> checked(() -> {
+            require(player.isOnline(), name + ": connected player disappeared");
+            require(failure == null && Boolean.valueOf(allowed).equals(success), name + ": future result differs");
+            require(events.size() == before + 1, name + ": expected exactly one real cross-world event");
+            Receipt receipt = events.get(before);
+            require(receipt.cancelled() != allowed && receipt.to().getWorld() == expected.getWorld()
+                    && receipt.to().getX() == expected.getX() && receipt.to().getY() == expected.getY()
+                    && receipt.to().getZ() == expected.getZ(), name + ": final event outcome/coordinates differ");
+            require(player.getWorld() == (allowed ? expected.getWorld() : origin), name + ": actual player world differs");
+            historical(player);
+            marker(name);
+            next.run();
+        })));
+    }
+
+    private void finish(Player player) {
+        historical(player);
+        require(player.getWorld() == earth().getWorld(), "Player not returned to Earth");
+        finished = true;
+        getLogger().info("NATIVE_TELEPORT_PASS boot=" + boot + " nativeEvents=" + events.size()
+                + " historicalTypedKeys=true connected=true");
+    }
+}

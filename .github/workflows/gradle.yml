@@ -213,6 +213,38 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
 
+      - name: Set up pinned connected teleport client
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install locked disposable protocol client
+        working-directory: scripts/teleport-client
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Native connected teleport permission and saved-marker restart
+        timeout-minutes: 14
+        run: |
+          set -euo pipefail
+          python3 scripts/run_native_teleport_permits.py \
+            --work .ci/connected-teleport \
+            --paper .ci/overflow/paper-26.3-273.jar \
+            --addon "dist/${OUTPUT_NAME}" \
+            --core .ci/Slimefun-Legacy4.1.83.jar \
+            --source-commit "$(git rev-parse HEAD)" \
+            --source-tree "$(git rev-parse HEAD^{tree})" \
+            --addon-sha256 "$(sha256sum "dist/${OUTPUT_NAME}" | cut -d' ' -f1)"
+      - name: Retain connected teleport receipts and failed state
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: paper-26.3-connected-teleport
+          path: |
+            .ci/connected-teleport/
+            !.ci/connected-teleport/server/libraries/**
+            !.ci/connected-teleport/server/versions/**
+            !.ci/connected-teleport/server/cache/**
+          include-hidden-files: true
+          if-no-files-found: warn
+
       - name: Upload canonical raw JAR artifact
         uses: actions/upload-artifact@v7
         with:
