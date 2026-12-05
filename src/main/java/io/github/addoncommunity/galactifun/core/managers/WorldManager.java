@@ -50,6 +50,7 @@ import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerPortalEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.world.PortalCreateEvent;
@@ -310,9 +311,14 @@ public final class WorldManager implements Listener {
         }
     }
 
+    @EventHandler
+    private void onPlayerQuit(@Nonnull PlayerQuitEvent e) {
+        TeleportAccess.disconnect(e.getPlayer());
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     private void onPlayerTeleport(@Nonnull PlayerTeleportEvent e) {
-        if (e instanceof PlayerTeleportEndGatewayEvent) return;
+        if (e instanceof PlayerTeleportEndGatewayEvent || e.getTo() == null) return;
         if (!e.getPlayer().hasPermission("galactifun.admin")) {
             if (e.getTo().getWorld() != null && e.getFrom().getWorld() != e.getTo().getWorld()) {
                 PlanetaryWorld fromWorld = getWorld(e.getFrom().getWorld());
@@ -323,7 +329,7 @@ public final class WorldManager implements Listener {
                         && !BaseUniverse.EARTH.equals(fromWorld)
                         || (BaseUniverse.EARTH.equals(fromWorld) && toWorld != null)
                 ) {
-                    if (!TeleportAccess.consume(e.getPlayer())) {
+                    if (!TeleportAccess.consume(e.getPlayer(), e.getTo())) {
                         e.setCancelled(true);
                     }
                 }

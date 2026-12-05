@@ -376,16 +376,12 @@ public final class StargateController extends SlimefunItem implements Listener {
         }
 
         AlienWorld world = Galactifun.worldManager().getAlienWorld(destBlock.getWorld());
-        if (world != null) {
-            TeleportAccess.grant(p);
-        }
-
-        p.teleportAsync(destBlock.getLocation().add(0.5, 0, 0.5)).whenComplete((success, throwable) -> {
-            if (world != null) {
-                TeleportAccess.revoke(p);
-            }
+        TeleportAccess.teleport(p, destBlock.getLocation().add(0.5, 0, 0.5),
+                world != null, p::teleportAsync).whenComplete((success, throwable) -> {
             if (throwable != null || !Boolean.TRUE.equals(success)) {
-                Scheduler.run(() -> Messages.red(p, "Stargate teleport failed safely."));
+                Scheduler.run(() -> {
+                    if (p.isOnline()) Messages.red(p, "Stargate teleport failed safely.");
+                });
             }
         });
     }

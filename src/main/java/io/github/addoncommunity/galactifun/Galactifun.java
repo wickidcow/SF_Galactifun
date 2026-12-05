@@ -28,6 +28,7 @@ import io.github.addoncommunity.galactifun.core.managers.AlienManager;
 import io.github.addoncommunity.galactifun.core.managers.ProtectionManager;
 import io.github.addoncommunity.galactifun.core.managers.WorldManager;
 import io.github.addoncommunity.galactifun.core.managers.StargateRegistry;
+import io.github.addoncommunity.galactifun.util.TeleportAccess;
 import io.github.mooy1.infinitylib.common.Scheduler;
 import io.github.mooy1.infinitylib.core.AbstractAddon;
 import io.github.mooy1.infinitylib.metrics.bukkit.Metrics;
@@ -134,6 +135,7 @@ public final class Galactifun extends AbstractAddon {
 
     @Override
     protected void disable() {
+        TeleportAccess.shutdown();
         StargateRegistry.shutdown();
         if (shouldDisable) {
             instance = null;
