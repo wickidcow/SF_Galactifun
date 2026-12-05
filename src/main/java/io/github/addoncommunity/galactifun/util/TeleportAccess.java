@@ -1,38 +1,63 @@
 package io.github.addoncommunity.galactifun.util;
 
-import io.github.addoncommunity.galactifun.Galactifun;
-import org.bukkit.NamespacedKey;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
+import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
-import org.bukkit.persistence.PersistentDataType;
 
-/**
- * One-shot permission marker used while Galactifun transports players between planetary worlds.
- * Replaces Bukkit's deprecated metadata API with the standard Persistent Data Container.
- */
+/** One-shot, session-local authorization for planetary travel. */
 public final class TeleportAccess {
+    private static final TeleportPermitRegistry PERMITS = new TeleportPermitRegistry(System::nanoTime);
 
     private TeleportAccess() {}
 
-    private static NamespacedKey key() {
-        return new NamespacedKey(Galactifun.instance(), "can_tp_alien_world");
+    private static TeleportPermitRegistry.Destination destination(Location location) {
+        if (location == null) return null;
+        World world = location.getWorld();
+        return world == null ? null : new TeleportPermitRegistry.Destination(
+                world.getUID(), location.getX(), location.getY(), location.getZ());
     }
 
+    /**
+     * Reserve one destination for the current session and release only that
+     * attempt on completion, including synchronous submission failures.
+     * Future cleanup never accesses Bukkit persistent data or the world.
+     */
+    public static CompletableFuture<Boolean> teleport(Player player, Location location,
+            boolean authorized, Function<Location, CompletableFuture<Boolean>> submit) {
+        Location target = location.clone();
+        TeleportPermitRegistry.Destination scope = destination(target);
+        if (scope == null) return CompletableFuture.completedFuture(false);
+        return PERMITS.submit(player.getUniqueId(), player, scope, authorized, () -> submit.apply(target));
+    }
+
+    public static boolean consume(Player player, Location location) {
+        TeleportPermitRegistry.Destination scope = destination(location);
+        return scope != null && PERMITS.consume(player.getUniqueId(), player, scope);
+    }
+
+    public static void disconnect(Player player) {
+        PERMITS.disconnect(player.getUniqueId(), player);
+    }
+
+    public static void shutdown() {
+        PERMITS.clear();
+    }
+
+    // Preserve binary compatibility for legacy callers, but never read or write
+    // the old saved can_tp_alien_world byte. A saved permission is not evidence
+    // of a currently authorized trip. Historical player data remains untouched.
     public static void grant(Entity entity) {
-        entity.getPersistentDataContainer().set(key(), PersistentDataType.BYTE, (byte) 1);
+        PERMITS.grantLegacy(entity.getUniqueId(), entity);
     }
 
     public static void revoke(Entity entity) {
-        entity.getPersistentDataContainer().remove(key());
+        PERMITS.revokeLegacy(entity.getUniqueId(), entity);
     }
 
     public static boolean consume(Player player) {
-        NamespacedKey key = key();
-        Byte allowed = player.getPersistentDataContainer().get(key, PersistentDataType.BYTE);
-        if (allowed != null && allowed == 1) {
-            player.getPersistentDataContainer().remove(key);
-            return true;
-        }
-        return false;
+        return PERMITS.consume(player.getUniqueId(), player, null);
     }
 }
