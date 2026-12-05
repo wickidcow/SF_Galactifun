@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Retained native baseline/fixed runner with exact source, input and log checks."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from urllib.request import Request, urlopen
+
+ACTIVE_WORK = None
+ACTIVE_PHASE = 'preflight'
+PAPER_SHA256 = '2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364'
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def download_paper(destination, evidence):
+    headers = {'User-Agent': 'GalactifunNativeOverflowValidation/1.0 (https://github.com/wickidcow/SF_Galactifun)'}
+    with urlopen(Request('https://fill.papermc.io/v3/projects/paper/versions/26.3/builds', headers=headers), timeout=45) as response:
+        builds = json.load(response)
+    require(isinstance(builds, list), 'Unexpected Paper build metadata')
+    record = next((row for row in builds if row.get('id') == 273 and row.get('channel') == 'STABLE'), None)
+    require(record is not None, 'Pinned Paper273 stable build absent')
+    download = record['downloads']['server:default']
+    require(download['checksums']['sha256'] == PAPER_SHA256
+            and download['url'].startswith('https://fill-data.papermc.io/'), 'Pinned Paper273 metadata differs')
+    (evidence / 'paper-download.json').write_text(json.dumps(record, indent=2) + '\n')
+    with urlopen(Request(download['url'], headers=headers), timeout=45) as response, destination.open('wb') as output:
+        shutil.copyfileobj(response, output)
+    require(sha(destination) == PAPER_SHA256, 'Pinned Paper273 downloaded bytes differ')
+
+
+def require_clean_log(review):
+    require(not review['classified_startup_network_failures']
+            and not review['unqualified_runtime_owner_storage_failures'],
+            'Clean CI acceptance rejects separately classified startup/network/runtime failures')
+
+
+def inspect_log(output, cases, fixed):
+    clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', output).replace('\r', '')
+    lines = [line.strip(' >') for line in clean.splitlines() if line.strip(' >')]
+    groups = []
+    for line in lines:
+        if re.match(r'\[\d\d:\d\d:\d\d (?:INFO|WARN|ERROR|SEVERE|FATAL)\]:', line) or not groups:
+            groups.append([line])
+        else:
+            groups[-1].append(line)
+    active = None
+    begun, recorded, expected_failures, startup_network = [], [], [], []
+    first_case_seen = False
+    suspicious = re.compile(r'\b(?:ERROR|SEVERE|FATAL)\b|Exception|Accessing (?:poi|chunk)|Thread .*failed.*check|off[- ](?:main|owner)|AsyncCatcher|Asynchronous (?:entity|chunk|world)|failed to (?:save|load)|database is locked', re.I)
+    for group in groups:
+        header = group[0]
+        begin = re.search(r'NATIVE_OVERFLOW_CASE_BEGIN (\w+)$', header)
+        end = re.search(r'NATIVE_OVERFLOW_CASE_RECORDED (\w+) spawnAttempts=(\d+)$', header)
+        if begin:
+            require(active is None and begin[1] in cases, 'Unexpected case start in full log')
+            active = begin[1]
+            begun.append(active)
+            first_case_seen = True
+        if end:
+            if fixed:
+                require(active == end[1] and int(end[2]) == cases[active]['events'], 'Unexpected case completion in full log')
+            recorded.append(end[1])
+            active = None
+        if not any(suspicious.search(line) for line in group):
+            continue
+        if fixed and active is not None and '[Galactifun] Rocket cargo transfer failed at Location{' in header:
+            expected = cases[active]
+            require(expected['outcome'] != 'commit' and active not in expected_failures, 'Unexpected/duplicate production transfer failure')
+            complete = str(expected['outcome'] == 'rollback').lower()
+            root = 'io.github.addoncommunity.galactifun.util.RocketCargoTransfer$TransferException: Rocket cargo transfer failed; rollback complete=' + complete
+            cause = 'Caused by: java.lang.IllegalStateException: ' + expected['cause']
+            non_frames = [line for line in group[1:] if not re.match(r'^\s+(?:at \S+|\.\.\. \d+ more)', line)]
+            require(non_frames == [root, cause], active + ': unexpected transfer exception/cause/suppression')
+            require(any('RocketCargoTransfer.transferPrepared(' in line for line in group)
+                    and any('Rocket.finishLaunch(' in line for line in group)
+                    and any('NativeRocketOverflowProbe.runCase(' in line for line in group),
+                    active + ': failure did not traverse the real launch transaction')
+            x = 2048 + 64 * list(cases).index(active)
+            require(f'x={x}.0,y=81.0,z=256.0,' in header, active + ': transfer failure source differs')
+            expected_failures.append(active)
+            continue
+        # Only these observed external network failures are classified, only
+        # before any native operation. No runtime/storage exception is waived.
+        body = [line for line in group[1:] if not re.match(r'^\s+(?:at \S+|\.\.\. \d+ more)', line)]
+        network = False
+        if not first_case_seen and header.endswith('WARN]: Failed to connect'):
+            network = body in [
+                ['com.mojang.authlib.exceptions.MinecraftClientException: Failed to read from https://discovery.minecraftservices.com/minecraft/client due to discovery.minecraftservices.com',
+                 'Caused by: java.net.UnknownHostException: discovery.minecraftservices.com'],
+                ['com.mojang.authlib.exceptions.MinecraftClientException: Services are unavailable'],
+            ] and any('MinecraftServicesDiscoveryService.' in line for line in group)
+        elif not first_case_seen and ('[PaperVersionFetcher] Error while parsing version' in header):
+            network = body == ['java.net.UnknownHostException: fill.papermc.io']
+        elif not first_case_seen and header.endswith('ERROR]: *** Error obtaining version information! Cannot fetch version info ***'):
+            network = not body and any('fill.papermc.io' in entry for entry in startup_network)
+        if network:
+            startup_network.append('\n'.join(group))
+            continue
+        raise RuntimeError('Unqualified runtime/owner/storage/log failure: ' + '\n'.join(group))
+    require(recorded == list(cases) and active is None, 'Recorded cases are absent, extra or reordered')
+    if fixed:
+        require(begun == list(cases), 'Case starts are absent, extra or reordered')
+        require(expected_failures == [name for name, case in cases.items() if case['outcome'] != 'commit'],
+                'Named production failure controls were absent or extra')
+    return {'expected_production_failures': expected_failures,
+            'classified_startup_network_failures': startup_network,
+            'unqualified_runtime_owner_storage_failures': [],
+            'all_lines_including_shutdown_checked': True}
+
+
+def main():
+    global ACTIVE_WORK, ACTIVE_PHASE
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--work', type=Path, required=True)
+    parser.add_argument('--addon', type=Path, required=True)
+    parser.add_argument('--core', type=Path, required=True)
+    parser.add_argument('--paper', type=Path)
+    parser.add_argument('--java-home', type=Path, default=Path(os.environ.get('JAVA_HOME', '/nonexistent-java-home')))
+    parser.add_argument('--gradle-cache', type=Path, default=Path(os.environ.get('GRADLE_USER_HOME', str(Path.home() / '.gradle'))))
+    parser.add_argument('--runtime-cache', type=Path)
+    parser.add_argument('--mode', choices=('baseline', 'fixed'), required=True)
+    parser.add_argument('--candidate-receipt', type=Path)
+    parser.add_argument('--source-commit')
+    parser.add_argument('--source-tree')
+    parser.add_argument('--addon-sha256')
+    parser.add_argument('--require-clean-runtime', action='store_true')
+    args = parser.parse_args()
+    work = args.work.resolve()
+    require(not work.exists(), 'Refusing to reuse an old run directory')
+    work.mkdir(parents=True)
+    ACTIVE_WORK = work
+    source = Path(__file__).resolve().parent.parent
+    evidence, server = work / 'evidence', work / 'server'
+    evidence.mkdir()
+    if args.paper is None:
+        args.paper = work / 'paper-26.3-273.jar'
+        download_paper(args.paper, evidence)
+    plugins = server / 'plugins'
+    plugins.mkdir(parents=True)
+    source_files = ['scripts/native_probe/NativeRocketOverflowProbe.java',
+                    'scripts/verify_rocket_overflow_receipts.py', 'scripts/run_native_rocket_overflow.py',
+                    'scripts/test_rocket_overflow_receipts.py']
+    import verify_rocket_overflow_receipts as reader
+    cases = reader.CASES if args.mode == 'baseline' else reader.FIXED_CASES
+    production_files = ['src/main/java/io/github/addoncommunity/galactifun/util/RocketCargoTransfer.java',
+                        'src/main/java/io/github/addoncommunity/galactifun/api/items/Rocket.java',
+                        'src/main/java/io/github/addoncommunity/galactifun/base/items/LaunchPadCore.java']
+    freeze = {'addon_source': '0d9cc3cf0d77824ed83176b9f88f82c8bb55cedc' if args.mode == 'baseline' else None,
+              'base_commit': '0d9cc3cf0d77824ed83176b9f88f82c8bb55cedc',
+              'base_tree': '47a19a88f76a255f3f44c98b2f682caa3b67c4e6',
+              'artifact_id': 15844575763 if args.mode == 'baseline' else None,
+              'artifact_run': 47339807911 if args.mode == 'baseline' else None,
+              'addon_sha256': sha(args.addon), 'core_sha256': sha(args.core), 'paper_sha256': sha(args.paper),
+              'sources': {name: sha(source / name) for name in source_files + production_files},
+              'expected_observations': cases, 'mode': args.mode}
+    if args.mode == 'baseline':
+        require(args.source_commit is None and args.candidate_receipt is None,
+                'Unchanged-master baseline cannot accept candidate source overrides')
+        require(freeze['addon_sha256'] == '29665e5111d68e1cddc8fffbbded0480d9feacb8df360f68c5ca14db1fe9858b', 'Wrong unchanged addon')
+        subprocess.run(['git', 'diff', '--exit-code', 'HEAD', '--', 'src/main'], cwd=source, check=True)
+    elif args.source_commit is not None:
+        require(args.candidate_receipt is None and args.require_clean_runtime, 'Clean-source CI needs strict runtime acceptance and no dirty build receipt')
+        require(re.fullmatch(r'[0-9a-f]{40}', args.source_commit or '') is not None
+                and re.fullmatch(r'[0-9a-f]{40}', args.source_tree or '') is not None
+                and re.fullmatch(r'[0-9a-f]{64}', args.addon_sha256 or '') is not None,
+                'Exact source/tree/raw CI bindings are required')
+        require(args.addon_sha256 == freeze['addon_sha256'], 'Supplied same-run raw addon differs')
+        require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip() == args.source_commit
+                and subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=source, text=True).strip() == args.source_tree,
+                'Actual source commit/tree differs')
+        require(not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=source, text=True).strip(),
+                'Clean committed-source gate contains tracked edits')
+        subprocess.run(['git', 'ls-files', '--error-unmatch', *source_files, *production_files], cwd=source,
+                       stdout=subprocess.DEVNULL, check=True)
+        freeze.update(addon_source=args.source_commit, addon_tree=args.source_tree, base_commit=None, base_tree=None,
+                      require_clean_runtime=True, provenance='clean committed-source CI; raw SHA supplied by same build job')
+    else:
+        require(args.candidate_receipt is not None, 'Fixed uncommitted candidate requires its build receipt')
+        receipt = json.loads(args.candidate_receipt.read_text())
+        require(receipt['source_commit'] is None and receipt['base_commit'] == freeze['base_commit']
+                and receipt['jar_sha256'] == freeze['addon_sha256'] and receipt['jar_bytes'] == args.addon.stat().st_size
+                and receipt['production_source_hashes'] == {name: freeze['sources'][name] for name in production_files},
+                'Candidate raw/source receipt mismatch')
+        require(receipt['unit_counts'] == {'tests': 28, 'failures': 0, 'errors': 0, 'skipped': 0}, 'Candidate unit gate incomplete')
+        freeze['candidate_receipt_sha256'] = sha(args.candidate_receipt)
+        shutil.copyfile(args.candidate_receipt, evidence / 'candidate-build-receipt.json')
+    require(freeze['core_sha256'] == '1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73', 'Wrong immutable v83')
+    require(freeze['paper_sha256'] == PAPER_SHA256, 'Wrong pinned Paper 26.3 build 273')
+    if freeze['base_commit'] is not None:
+        require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip() == freeze['base_commit'], 'Wrong base checkout')
+    (evidence / 'production.patch').write_bytes(subprocess.check_output(['git', 'diff', 'HEAD', '--', 'src/main'], cwd=source))
+    (evidence / 'pre-run-freeze.json').write_text(json.dumps(freeze, indent=2) + '\n')
+    for name in source_files + production_files:
+        target = evidence / 'frozen-source' / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, target)
+    if args.runtime_cache is not None:
+        for name in ('libraries', 'versions', 'cache'):
+            shutil.copytree(args.runtime_cache / name, server / name, copy_function=os.link)
+    shutil.copyfile(args.addon, plugins / 'SF_Galactifun.jar')
+    shutil.copyfile(args.core, plugins / 'Slimefun-Legacy.jar')
+    classes = evidence / 'probe-classes'
+    classes.mkdir()
+    jars = sorted((args.gradle_cache / 'caches/modules-2/files-2.1').glob('*/*/*/*/*.jar'))
+    api = [p for p in jars if '/paper-api/26.3.build.273-stable/' in str(p)]
+    require(len(api) == 1, 'Expected exact Paper 273 API')
+    deps = [p for p in jars if '/paper-api/' not in str(p)]
+    classpath = os.pathsep.join(map(str, api + [args.core.resolve()] + deps))
+    with (evidence / 'compile.log').open('wb') as log:
+        ACTIVE_PHASE = 'compile-helper'
+        subprocess.run([str(args.java_home / 'bin/javac'), '--release', '21', '-encoding', 'UTF-8',
+                        '-cp', classpath, '-d', str(classes), str(evidence / 'frozen-source' / source_files[0])], stdout=log, stderr=subprocess.STDOUT, check=True)
+    (classes / 'plugin.yml').write_text("name: NativeRocketOverflowProbe\nmain: test.galactifun.NativeRocketOverflowProbe\nversion: '1.0'\napi-version: '1.21.11'\ndepend: [Galactifun]\n")
+    subprocess.run([str(args.java_home / 'bin/jar'), 'cf', str(plugins / 'NativeRocketOverflowProbe.jar'), '-C', str(classes), '.'], check=True)
+    (server / 'eula.txt').write_text('eula=true\n')
+    (server / 'server.properties').write_text('online-mode=false\nserver-ip=127.0.0.1\nserver-port=25643\nspawn-protection=0\nview-distance=2\nsimulation-distance=2\nlevel-type=minecraft:flat\nmax-players=1\n'
+            'generator-settings={"biome":"minecraft:plains","layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:stone","height":2},{"block":"minecraft:grass_block","height":1}]}\n')
+    (plugins / 'Galactifun').mkdir()
+    gates = b'# native synthetic fixture; original unknown keys retained\nowner: overflow-fixture\ngates: {}\n'
+    (plugins / 'Galactifun/stargates.yml').write_bytes(gates)
+    log_path = evidence / 'server.log'
+    marker = f'NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases={len(cases)} actualFinishLaunch=true'
+    command = [str(args.java_home / 'bin/java'), '-Xms512M', '-Xmx2G', '-Dgalactifun.overflow.mode=' + args.mode,
+               '-jar', str(args.paper.resolve()), 'nogui']
+    process = None
+    ACTIVE_PHASE = 'native-runtime'
+    with log_path.open('wb') as log:
+        try:
+            process = subprocess.Popen(command, cwd=server, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+            deadline = time.monotonic() + 240
+            while process.poll() is None and time.monotonic() < deadline:
+                output = log_path.read_text(errors='replace')
+                if marker in output or 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' in output:
+                    break
+                time.sleep(0.5)
+            if process.poll() is None:
+                process.stdin.write(b'stop\n')
+                process.stdin.flush()
+                try: process.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=15)
+                    raise RuntimeError('Native server did not stop normally')
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait(timeout=15)
+    output = log_path.read_text(errors='replace')
+    require(process.returncode == 0, 'Native server exit was nonzero')
+    require(output.count(marker) == 1 and 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' not in output,
+            'Native fixture incomplete; original full log/world retained')
+    ACTIVE_PHASE = 'full-log-review'
+    logs = inspect_log(output, cases, args.mode == 'fixed')
+    (evidence / 'full-log-review.json').write_text(json.dumps(logs, indent=2) + '\n')
+    if args.require_clean_runtime:
+        require_clean_log(logs)
+    require((plugins / 'Galactifun/stargates.yml').read_bytes() == gates, 'Original saved gate bytes changed')
+    environment = json.loads((plugins / 'NativeRocketOverflowProbe/environment.json').read_text())
+    require(environment['ownerThread'] is True and environment['addon']['sha256'] == freeze['addon_sha256']
+            and environment['core']['sha256'] == freeze['core_sha256']
+            and environment['addon']['version'] == '1.0.11' and environment['core']['version'] == '4.1.83'
+            and environment['paper'] == '26.3-273-f9a9898 (MC: 26.3)', 'Actual native environment/input mismatch')
+    require(all(sha(source / name) == expected for name, expected in freeze['sources'].items()), 'Source changed after freeze')
+    ACTIVE_PHASE = 'independent-native-oracle'
+    result = (reader.review if args.mode == 'baseline' else reader.review_fixed)(plugins / 'NativeRocketOverflowProbe')
+    result.update({'inputs': freeze, 'process_exit': process.returncode, 'full_log_sha256': sha(log_path),
+                   'helper_sha256': sha(plugins / 'NativeRocketOverflowProbe.jar'), 'log_review': logs,
+                   'saved_world_and_database_retained': True})
+    (evidence / (args.mode + '-review.json')).write_text(json.dumps(result, indent=2) + '\n')
+    files = {}
+    for path in sorted(work.rglob('*')):
+        relative = path.relative_to(work)
+        if not path.is_file() or relative == Path('paper-26.3-273.jar') or relative.parts[:2] in [('server', 'libraries'), ('server', 'versions'), ('server', 'cache')]:
+            continue
+        files[str(relative)] = {'bytes': path.stat().st_size, 'sha256': sha(path)}
+    (evidence / 'retained-file-inventory.json').write_text(json.dumps(files, indent=2) + '\n')
+    print(json.dumps({'result': result['result'], 'evidence': str(evidence), 'cases': result['cases']}, indent=2))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as failure:
+        if ACTIVE_WORK is not None:
+            status = 'EXPECTATION_REJECTED' if ACTIVE_PHASE == 'independent-native-oracle' else 'RUNTIME_REJECTED' if ACTIVE_PHASE == 'full-log-review' else 'INCOMPLETE'
+            log = ACTIVE_WORK / 'evidence/server.log'
+            (ACTIVE_WORK / 'run-failure.json').write_text(json.dumps({
+                'status': status, 'phase': ACTIVE_PHASE, 'error': str(failure),
+                'full_log_sha256': sha(log) if log.exists() else None,
+                'world_database_and_original_logs_retained': True,
+                'qualification_pass': False}, indent=2) + '\n')
+        raise

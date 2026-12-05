@@ -519,11 +519,10 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         Location sourceLocation = rocket.getLocation();
         World playerWorld = sourceLocation.getWorld();
 
-        // Physical debit and destination insertion share one bounded synchronous transaction.
-        // World drops and entity teleportation follow only after a successful inventory commit.
-        List<ItemStack> leftovers;
+        // Physical debit, destination insertion and observed native overflow admission share
+        // one bounded transaction. Entity teleportation remains a separate subsequent phase.
         try {
-            leftovers = RocketCargoTransfer.transfer(rocket, inv, delivery);
+            RocketCargoTransfer.transferWithDrops(rocket, destBlock, inv, delivery);
         } catch (RocketCargoTransfer.TransferException failure) {
             Galactifun.instance().getLogger().log(java.util.logging.Level.SEVERE,
                     "Rocket cargo transfer failed at " + sourceLocation, failure);
@@ -539,9 +538,6 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         }
 
         RocketLaunchRegistry.releaseAttempt(key, attempt);
-        for (ItemStack leftover : leftovers) {
-            destBlock.getWorld().dropItemNaturally(destBlock.getLocation().add(0.5, 1, 0.5), leftover);
-        }
 
         boolean showLaunchAnimation = false;
         for (Entity entity : playerWorld.getEntities()) {
