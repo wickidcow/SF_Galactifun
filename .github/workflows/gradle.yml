@@ -2,7 +2,7 @@ name: Build Galactifun
 
 on:
   push:
-    branches: [master]
+    branches: [master, fix/rocket-recovery-journal-20261206]
     tags: ['v*']
   pull_request:
     branches: [master]

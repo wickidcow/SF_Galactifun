@@ -18,3 +18,7 @@ The GFI1 envelope preserves opaque native source/pad/landing images, indexed ori
 Read-only outcome inspection validates both the exact pending receipt and the outcome's checksum, attempt UUID, enum value and digest binding. Missing results are distinct from malformed results; even a verified in-memory outcome never authorizes automatic release. A journal directory that vanishes during the process is an error, not an empty reservation registry. This is not protection against an administrator removing/replacing the entire journal between boots.
 
 The new envelope and outcome reader remain unwired to live launches; no production reservation or recovery policy changes in this revision.
+
+## Native read-only capture candidate
+
+The private preparation probe captures GFB1 block identities (world UUID, signed coordinates, block data, sorted SF data), native skull PDC and profile item, physical pad fuel, all 36 cargo slots, landing chest PDC, every landing before/after slot and planned overflow. It shares the existing CargoSnapshot and LandingPlan without calling debit, apply, spawn or journal admission. The existing native overflow fixture decodes and independently compares the captured fields and staged inventory before executing the original transaction cases. The build-only workflow is explicitly enabled on this isolated branch; publisher is unchanged. No automatic recovery or live journal integration. Chest lock/name, all pad noncargo state, admitted entity UUIDs, authentic world restart reconciliation and Windows durability remain unproven.

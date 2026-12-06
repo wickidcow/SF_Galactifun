@@ -241,6 +241,25 @@ public final class LaunchPadCore extends TickingMenuBlock {
             return before.values().stream().filter(Objects::nonNull).map(ItemStack::clone).toList();
         }
 
+        /** Exact prepared physical cargo slot bytes, including explicit empty slots. */
+        public List<io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage.Slot> recoverySlots() {
+            if (menu == null || before.size() != CARGO_SLOTS.length) {
+                throw new IllegalStateException("Recovery requires all physical cargo slots");
+            }
+            return before.entrySet().stream().map(entry ->
+                    new io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage.Slot(
+                            entry.getKey(), entry.getValue() == null ? new byte[0] : entry.getValue().serializeAsBytes()))
+                    .toList();
+        }
+
+        public boolean matchesPrepared() {
+            if (debitAttempted || menu == null || !samePad()) return false;
+            for (var entry : before.entrySet()) {
+                if (!sameCargo(entry.getValue(), menu.getItemInSlot(entry.getKey()))) return false;
+            }
+            return true;
+        }
+
         public void debit() {
             if (debitAttempted) throw new IllegalStateException("Cargo snapshot was already debited");
             if (menu == null) return;

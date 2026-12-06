@@ -3,6 +3,13 @@ package io.github.addoncommunity.galactifun.util;
 import io.github.addoncommunity.galactifun.base.items.LaunchPadCore;
 import io.github.addoncommunity.galactifun.Galactifun;
 import java.io.IOException;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.TreeMap;
+import io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage;
+import io.papermc.paper.datacomponent.DataComponentTypes;
+import org.bukkit.block.BlockFace;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -120,6 +127,90 @@ public final class RocketCargoTransfer {
         } finally {
             if (drops != null) drops.close();
         }
+    }
+
+    /**
+     * Read-only preparation exercised by the native recovery probe. Not yet used for
+     * live admission: the persistent journal and entity receipts must be integrated first.
+     */
+    private static byte[] captureRecoveryImage(Block rocket, Block landingBlock, Inventory destination,
+                                               List<ItemStack> retainedPayload) throws IOException {
+        if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("Recovery capture requires the Paper owner thread");
+        SourceSnapshot source = new SourceSnapshot(rocket);
+        LaunchPadCore.CargoSnapshot cargo = LaunchPadCore.snapshotVisibleCargo(rocket);
+        List<ItemStack> delivery = new ArrayList<>();
+        retainedPayload.forEach(item -> delivery.add(item.clone()));
+        delivery.addAll(cargo.items());
+        LandingPlan landing = new LandingPlan(destination, delivery, landingBlock);
+        Block pad = rocket.getRelative(BlockFace.DOWN);
+        var padData = SFStorage.data(pad.getLocation());
+        var menu = SFStorage.menu(pad);
+        if (padData == null || menu == null || !(landingBlock.getState() instanceof Chest chest)) {
+            throw new IllegalStateException("Recovery capture requires attached pad and chest");
+        }
+        ItemStack visual = new ItemStack(source.skull.getType());
+        if (source.skull.getProfile() != null) {
+            visual.setData(DataComponentTypes.PROFILE, source.skull.getProfile());
+        }
+        byte[] sourceImage = blockImage(rocket, source.id, source.data,
+                source.skull.getPersistentDataContainer().serializeToBytes(), itemBytes(visual));
+        byte[] padImage = blockImage(pad, padData.getSfId(), padData.getAllData(),
+                new byte[0], itemBytes(menu.getItemInSlot(49)));
+        byte[] landingImage = blockImage(landingBlock, "", Map.of(),
+                chest.getPersistentDataContainer().serializeToBytes(), new byte[0]);
+        var image = new RocketRecoveryImage.Image(sourceImage, padImage, landingImage, cargo.recoverySlots(),
+                indexed(landing.before), indexed(landing.after),
+                landing.leftovers.stream().map(RocketCargoTransfer::itemBytes).toList());
+        if (!source.matches() || !landing.attached() || !cargo.matchesPrepared()) {
+            throw new IllegalStateException("Recovery capture changed during preparation");
+        }
+        for (int i = 0; i < landing.before.length; i++) {
+            if (!same(landing.before[i], destination.getItem(i))) {
+                throw new IllegalStateException("Landing changed during recovery capture");
+            }
+        }
+        return RocketRecoveryImage.encode(image);
+    }
+
+    private static byte[] blockImage(Block block, String id, Map<String, String> data,
+                                     byte[] pdc, byte[] extra) throws IOException {
+        var buffer = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(buffer)) {
+            out.writeInt(0x47464231); // GFB1: identity, native block data, sorted SF strings, PDC and extra.
+            UUID world = block.getWorld().getUID();
+            out.writeLong(world.getMostSignificantBits());
+            out.writeLong(world.getLeastSignificantBits());
+            out.writeInt(block.getX());
+            out.writeInt(block.getY());
+            out.writeInt(block.getZ());
+            writeBytes(out, block.getBlockData().getAsString().getBytes(StandardCharsets.UTF_8));
+            writeBytes(out, id.getBytes(StandardCharsets.UTF_8));
+            out.writeInt(data.size());
+            for (var entry : new TreeMap<>(data).entrySet()) {
+                writeBytes(out, entry.getKey().getBytes(StandardCharsets.UTF_8));
+                writeBytes(out, entry.getValue().getBytes(StandardCharsets.UTF_8));
+            }
+            writeBytes(out, pdc);
+            writeBytes(out, extra);
+        }
+        return buffer.toByteArray();
+    }
+
+    private static void writeBytes(DataOutputStream out, byte[] bytes) throws IOException {
+        out.writeInt(bytes.length);
+        out.write(bytes);
+    }
+
+    private static byte[] itemBytes(ItemStack item) {
+        return empty(item) ? new byte[0] : item.serializeAsBytes();
+    }
+
+    private static List<RocketRecoveryImage.Slot> indexed(ItemStack[] items) {
+        var slots = new ArrayList<RocketRecoveryImage.Slot>(items.length);
+        for (int i = 0; i < items.length; i++) {
+            slots.add(new RocketRecoveryImage.Slot(i, itemBytes(items[i])));
+        }
+        return slots;
     }
 
     public static final class TransferException extends IllegalStateException {

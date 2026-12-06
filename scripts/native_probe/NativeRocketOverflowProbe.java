@@ -268,6 +268,10 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         expectedDelivery.add(rocketItem.getItem().clone());
         expectedDelivery.addAll(cargo);
         row.put("expectedDelivery", expectedDelivery.stream().map(NativeRocketOverflowProbe::stack).toList());
+        if (!System.getProperty("galactifun.overflow.mode", "fixed").equals("baseline")) {
+            row.put("recoveryCapture", verifyRecoveryCapture(loader, rocket, pad, destination, inventory, menu,
+                    expectedDelivery.subList(0, 2), expectedDelivery));
+        }
         row.put("physicalFuelBefore", stack(physicalFuel));
         row.put("destinationBefore", stacks(inventory.getStorageContents()));
         row.put("foreignBefore", entity(foreignEntity));
@@ -335,6 +339,97 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         write(name + ".json", row);
         if (invocationFailure != null) throw new IllegalStateException("Actual finishLaunch threw", invocationFailure);
         getLogger().info("NATIVE_OVERFLOW_CASE_RECORDED " + name + " spawnAttempts=" + spawnCount);
+    }
+
+    private Map<String, Object> verifyRecoveryCapture(ClassLoader loader, Block rocket, Block pad, Block destination,
+            Inventory inventory, me.mrCookieSlime.Slimefun.api.inventory.BlockMenu menu,
+            List<ItemStack> retained, List<ItemStack> expectedDelivery) throws Exception {
+        Class<?> transfer = loader.loadClass("io.github.addoncommunity.galactifun.util.RocketCargoTransfer");
+        var capture = transfer.getDeclaredMethod("captureRecoveryImage", Block.class, Block.class, Inventory.class, List.class);
+        capture.setAccessible(true);
+        byte[] bytes = (byte[]) capture.invoke(null, rocket, destination, inventory, retained);
+        Class<?> codec = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage");
+        Object image = codec.getMethod("decode", byte[].class).invoke(null, bytes);
+        byte[] roundtrip = (byte[]) codec.getMethod("encode", image.getClass()).invoke(null, image);
+        if (!Arrays.equals(bytes, roundtrip)) throw new AssertionError("Recovery image round trip changed");
+        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+        Skull skull = (Skull) rocket.getState();
+        ItemStack visual = new ItemStack(skull.getType());
+        visual.setData(DataComponentTypes.PROFILE, skull.getProfile());
+        verifyBlockImage((byte[]) image.getClass().getMethod("source").invoke(image), rocket,
+                controller.getBlockData(rocket.getLocation()).getSfId(),
+                controller.getBlockData(rocket.getLocation()).getAllData(),
+                skull.getPersistentDataContainer().serializeToBytes(), visual.serializeAsBytes());
+        verifyBlockImage((byte[]) image.getClass().getMethod("pad").invoke(image), pad,
+                controller.getBlockData(pad.getLocation()).getSfId(),
+                controller.getBlockData(pad.getLocation()).getAllData(),
+                new byte[0], menu.getItemInSlot(49).serializeAsBytes());
+        verifyBlockImage((byte[]) image.getClass().getMethod("landing").invoke(image), destination, "", Map.of(),
+                ((Chest) destination.getState()).getPersistentDataContainer().serializeToBytes(), new byte[0]);
+        List<?> cargo = (List<?>) image.getClass().getMethod("cargo").invoke(image);
+        if (cargo.size() != 36) throw new AssertionError("Missing physical cargo slots");
+        for (int i = 0; i < 36; i++) verifyRecoverySlot(cargo.get(i), i, menu.getItemInSlot(i));
+        List<?> before = (List<?>) image.getClass().getMethod("before").invoke(image);
+        List<?> after = (List<?>) image.getClass().getMethod("after").invoke(image);
+        if (before.size() != inventory.getSize() || after.size() != before.size())
+            throw new AssertionError("Missing destination slots");
+        Inventory staging = Bukkit.createInventory(null, inventory.getSize());
+        staging.setMaxStackSize(inventory.getMaxStackSize());
+        for (int i = 0; i < before.size(); i++) {
+            ItemStack current = inventory.getItem(i);
+            verifyRecoverySlot(before.get(i), i, current);
+            staging.setItem(i, current == null ? null : current.clone());
+        }
+        List<ItemStack> overflow = new ArrayList<>();
+        for (ItemStack expected : expectedDelivery) {
+            staging.addItem(expected.clone()).values().forEach(item -> overflow.add(item.clone()));
+        }
+        for (int i = 0; i < after.size(); i++) verifyRecoverySlot(after.get(i), i, staging.getItem(i));
+        List<?> actualOverflow = (List<?>) image.getClass().getMethod("overflow").invoke(image);
+        if (actualOverflow.size() != overflow.size()) throw new AssertionError("Recovery overflow count differs");
+        for (int i = 0; i < overflow.size(); i++) {
+            if (!Arrays.equals((byte[]) actualOverflow.get(i), overflow.get(i).serializeAsBytes()))
+                throw new AssertionError("Recovery overflow bytes differ");
+        }
+        if (!Arrays.equals(bytes, (byte[]) capture.invoke(null, rocket, destination, inventory, retained)))
+            throw new AssertionError("Repeated read-only recovery capture changed");
+        return Map.of("bytes", bytes.length, "cargoSlots", cargo.size(), "landingSlots", before.size(),
+                "overflow", overflow.size(), "verified", true,
+                "sha256", java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
+    }
+
+    private static void verifyRecoverySlot(Object slot, int index, ItemStack expected) throws Exception {
+        byte[] bytes = expected == null || expected.getType().isAir() ? new byte[0] : expected.serializeAsBytes();
+        if (!slot.getClass().getMethod("index").invoke(slot).equals(index)
+                || !Arrays.equals(bytes, (byte[]) slot.getClass().getMethod("item").invoke(slot))) {
+            throw new AssertionError("Recovery slot differs: " + index);
+        }
+    }
+
+    private static void verifyBlockImage(byte[] bytes, Block block, String id, Map<String, String> data,
+                                         byte[] pdc, byte[] extra) throws Exception {
+        try (var in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes))) {
+            UUID world = block.getWorld().getUID();
+            if (in.readInt() != 0x47464231 || in.readLong() != world.getMostSignificantBits()
+                    || in.readLong() != world.getLeastSignificantBits() || in.readInt() != block.getX()
+                    || in.readInt() != block.getY() || in.readInt() != block.getZ()
+                    || !new String(readImageBytes(in), StandardCharsets.UTF_8).equals(block.getBlockData().getAsString())
+                    || !new String(readImageBytes(in), StandardCharsets.UTF_8).equals(id)
+                    || in.readInt() != data.size()) throw new AssertionError("Recovery block identity differs");
+            for (var entry : new java.util.TreeMap<>(data).entrySet()) {
+                if (!new String(readImageBytes(in), StandardCharsets.UTF_8).equals(entry.getKey())
+                        || !new String(readImageBytes(in), StandardCharsets.UTF_8).equals(entry.getValue()))
+                    throw new AssertionError("Recovery SF data differs");
+            }
+            if (!Arrays.equals(readImageBytes(in), pdc) || !Arrays.equals(readImageBytes(in), extra)
+                    || in.available() != 0) throw new AssertionError("Recovery block metadata differs");
+        }
+    }
+
+    private static byte[] readImageBytes(java.io.DataInputStream in) throws java.io.IOException {
+        int length = in.readInt();
+        if (length < 0 || length > in.available()) throw new java.io.IOException("Invalid native image length");
+        return in.readNBytes(length);
     }
 
     private Block sourceWrapper(Block source, String name) {
