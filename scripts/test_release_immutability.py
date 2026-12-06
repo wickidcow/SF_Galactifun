@@ -114,9 +114,9 @@ def verify_policy(build: str, release: str) -> None:
 
 def verify_native_candidate_gates(build: str, release: str) -> None:
     """Every release rebuild must run the same native overflow and connected gates on its own JAR."""
-    start = "      - name: Resolve exact Paper 273 overflow probe API\\n"
-    build_end = "      - name: Upload canonical raw JAR artifact\\n"
-    release_end = "      - name: Recheck release JAR after native restart\\n"
+    start = "      - name: Resolve exact Paper 273 overflow probe API\n"
+    build_end = "      - name: Upload canonical raw JAR artifact\n"
+    release_end = "      - name: Recheck release JAR after native restart\n"
     def extract(workflow: str, end: str) -> str:
         if workflow.count(start) != 1 or workflow.count(end) != 1:
             raise PolicyError("Missing or duplicate candidate-native gate boundary")
@@ -127,10 +127,10 @@ def verify_native_candidate_gates(build: str, release: str) -> None:
     candidate = extract(build, build_end)
     publisher = extract(release, release_end)
     normalized = (publisher.replace("build/libs/${OUTPUT_NAME}", "dist/${OUTPUT_NAME}")
-                  .replace("name: release-paper-26.3-native-overflow-admission\\n",
-                           "name: paper-26.3-native-overflow-admission\\n")
-                  .replace("name: release-paper-26.3-connected-teleport\\n",
-                           "name: paper-26.3-connected-teleport\\n")
+                  .replace("name: release-paper-26.3-native-overflow-admission\n",
+                           "name: paper-26.3-native-overflow-admission\n")
+                  .replace("name: release-paper-26.3-connected-teleport\n",
+                           "name: paper-26.3-connected-teleport\n")
                   .replace('-PprojectVersion="$VERSION"', "-PprojectVersion=1.0.11"))
     if candidate != normalized:
         raise PolicyError("Publisher and CI must run identical native candidate gates")
@@ -293,8 +293,8 @@ class ReleaseImmutabilityTest(unittest.TestCase):
                 '--addon "build/libs/${OUTPUT_NAME}"', '--addon "previous.jar"'))
 
     def test_native_candidate_gates_cannot_ignore_failure(self):
-        token = "      - name: Native connected teleport permission and saved-marker restart\\n"
-        for inject in ("        continue-on-error: true\\n", "        if: false\\n"):
+        token = "      - name: Native connected teleport permission and saved-marker restart\n"
+        for inject in ("        continue-on-error: true\n", "        if: false\n"):
             with self.subTest(inject=inject), self.assertRaises(PolicyError):
                 verify_native_candidate_gates(self.build.replace(token, token + inject),
                                               self.release.replace(token, token + inject))
