@@ -31,6 +31,9 @@ public final class RocketRecoveryJournal {
     private static final int MAX_IMAGE = 16 * 1024 * 1024;
     private static final int MAX_RECORD = MAX_IMAGE + 256;
     private static final int DIGEST_SIZE = 32;
+    private static final int PENDING_OVERHEAD = 4 + 2 * (16 + 3 * 4) + 16 + 4 + DIGEST_SIZE;
+    // Conservative upper bound on the current fixed-size GFO1 and observed-outcome receipts.
+    private static final int FOLLOWUP_RECORD_BUDGET = 256;
     private static final int OVERFLOW_MAGIC = 0x47464f31;
     // Draft safety limits: refuse oversized recovery sets, never truncate or discard evidence.
     static final int MAX_INSPECTION_ENTRIES = 1024;
@@ -103,7 +106,18 @@ public final class RocketRecoveryJournal {
         return inspectIndex().summaries();
     }
 
-    private record Inspection(List<PendingSummary> summaries, Set<Site> sites, Set<UUID> attempts) {}
+    private record Inspection(List<PendingSummary> summaries, Set<Site> sites, Set<UUID> attempts,
+                              long reservedEntries, long reservedBytes) {}
+
+    private record Budget(long entries, long bytes) {}
+
+    /** Reserve room for the entire attempt before the first physical debit, not just its pending file. */
+    private static Budget budget(Receipt receipt) throws IOException {
+        int overflowCount = RocketRecoveryImage.plannedOverflowCount(receipt.image);
+        long followups = 1L + 2L * overflowCount; // one outcome, intent and admission for every possible drop
+        return new Budget(1L + followups,
+                PENDING_OVERHEAD + (long) receipt.image.length + followups * FOLLOWUP_RECORD_BUDGET);
+    }
 
     private Inspection inspectIndex() throws IOException {
         Set<String> names = entryNames();
@@ -111,10 +125,15 @@ public final class RocketRecoveryJournal {
         List<PendingSummary> summaries = new ArrayList<>();
         Set<Site> reservedSites = new HashSet<>();
         Set<UUID> attempts = new HashSet<>();
+        long reservedEntries = 0;
+        long reservedBytes = 0;
         for (String name : names) {
             if (!name.endsWith(".pending")) continue;
             Site source = parsePendingName(name);
             Receipt receipt = readPending(source);
+            Budget reservation = budget(receipt);
+            reservedEntries += reservation.entries();
+            reservedBytes += reservation.bytes();
             if (!attempts.add(receipt.attempt())) throw new IOException("Duplicate outstanding recovery attempt");
             for (Site site : occupiedSites(source, receipt.destination())) {
                 if (!reservedSites.add(site)) throw new IOException("Overlapping outstanding rocket recovery sites");
@@ -133,7 +152,8 @@ public final class RocketRecoveryJournal {
         if (!recognized.equals(names) || !names.equals(entryNames())) {
             throw new IOException("Unknown, orphaned or changing recovery journal entries");
         }
-        return new Inspection(List.copyOf(summaries), Set.copyOf(reservedSites), Set.copyOf(attempts));
+        return new Inspection(List.copyOf(summaries), Set.copyOf(reservedSites), Set.copyOf(attempts),
+                reservedEntries, reservedBytes);
     }
 
     private Set<String> entryNames() throws IOException {
@@ -220,6 +240,11 @@ public final class RocketRecoveryJournal {
             }
             if (index.attempts().contains(receipt.attempt())) {
                 throw new IOException("Recovery attempt identity already exists");
+            }
+            Budget reservation = budget(receipt);
+            if (reservation.entries() > MAX_INSPECTION_ENTRIES - index.reservedEntries()
+                    || reservation.bytes() > MAX_INSPECTION_BYTES - index.reservedBytes()) {
+                throw new IOException("Recovery journal projected capacity exceeded before admission");
             }
             writeOnce(pending(receipt.source()), encode(receipt));
         }

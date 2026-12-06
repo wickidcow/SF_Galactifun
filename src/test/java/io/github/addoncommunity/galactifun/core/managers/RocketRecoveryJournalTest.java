@@ -252,6 +252,54 @@ class RocketRecoveryJournalTest {
         }
     }
 
+    private Receipt projectedReceipt(int overflowCount) throws IOException {
+        var slots = java.util.stream.IntStream.range(0, 9)
+                .mapToObj(i -> new RocketRecoveryImage.Slot(i, new byte[0])).toList();
+        var overflow = java.util.stream.IntStream.range(0, overflowCount)
+                .mapToObj(i -> new byte[] {7}).toList();
+        return new Receipt(source, destination, UUID.randomUUID(), RocketRecoveryImage.encode(
+                new RocketRecoveryImage.Image(bytes, bytes, bytes, java.util.List.of(), slots, slots, overflow)));
+    }
+
+    @Test
+    void projectedOverflowCapacityIsReservedBeforeAnyWrite() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var oversized = projectedReceipt(RocketRecoveryJournal.MAX_INSPECTION_ENTRIES / 2);
+        IOException rejected = assertThrows(IOException.class, () -> journal.prepare(oversized));
+        assertTrue(rejected.getMessage().contains("projected capacity"));
+        assertFalse(journal.hasPending(source));
+        assertTrue(journal.inspectPending().isEmpty());
+        try (var entries = Files.list(directory)) { assertEquals(0, entries.count()); }
+
+        var exact = projectedReceipt((RocketRecoveryJournal.MAX_INSPECTION_ENTRIES - 2) / 2);
+        journal.prepare(exact);
+        byte[] original = Files.readAllBytes(pending(source));
+        var reopened = new RocketRecoveryJournal(directory);
+        var fresh = new Site(source.world(), 11, 22, 33);
+        var remote = new Site(destination.world(), 21, 32, 43);
+        IOException blocked = assertThrows(IOException.class, () -> reopened.prepare(
+                new Receipt(fresh, remote, UUID.randomUUID(), bytes)));
+        assertTrue(blocked.getMessage().contains("projected capacity"));
+        assertFalse(reopened.hasPending(fresh));
+        var entity = UUID.randomUUID();
+        reopened.recordOverflowIntent(exact, 0, destination.world(), entity, new byte[] {7});
+        reopened.recordOverflowAdmission(exact, 0, destination.world(), entity, new byte[] {7});
+        reopened.recordOutcome(exact, Outcome.UNCERTAIN);
+        assertEquals(1, reopened.inspectPending().size());
+        assertEquals(1, reopened.readOverflowEvidence(exact).size());
+        assertArrayEquals(original, Files.readAllBytes(pending(source)));
+        assertThrows(IOException.class, () -> reopened.prepare(new Receipt(fresh, remote, UUID.randomUUID(), bytes)));
+    }
+
+    @Test
+    void malformedRecognizedPlanDoesNotAdmit() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var malformed = new Receipt(source, destination, UUID.randomUUID(), new byte[] {0x47, 0x46, 0x49, 0x31});
+        assertThrows(IOException.class, () -> journal.prepare(malformed));
+        assertFalse(journal.hasPending(source));
+        assertTrue(journal.inspectPending().isEmpty());
+    }
+
     @Test
     void unknownAndMisnamedEntriesFailStartupInspection() throws Exception {
         var journal = new RocketRecoveryJournal(directory);

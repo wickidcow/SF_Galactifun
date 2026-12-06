@@ -83,6 +83,12 @@ public final class RocketRecoveryImage {
         return buffer.toByteArray();
     }
 
+    /** Opaque foundation receipts have no GFI1 drop plan; recognized structured images must decode exactly. */
+    static int plannedOverflowCount(byte[] bytes) throws IOException {
+        if (bytes.length < Integer.BYTES || java.nio.ByteBuffer.wrap(bytes).getInt() != MAGIC) return 0;
+        return decode(bytes).overflow.size();
+    }
+
     public static Image decode(byte[] bytes) throws IOException {
         if (bytes.length > MAX_BYTES) throw new IOException("Recovery image too large");
         try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
