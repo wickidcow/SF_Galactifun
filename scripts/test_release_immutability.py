@@ -90,6 +90,8 @@ def verify_policy(build: str, release: str) -> None:
     if release.count("sha256sum --check --strict .ci/release-jar.sha256") != 2:
         raise PolicyError("Release JAR must remain byte-identical after restart")
 
+    verify_native_candidate_gates(build, release)
+
     # Require both newer runtime pairings in the publisher, not just in PR CI.
     publish = release.index("      - name: Publish a new release only")
     qualification = release[:publish]
@@ -108,6 +110,59 @@ def verify_policy(build: str, release: str) -> None:
         raise PolicyError("Release candidate core must be source-pinned")
     if 'echo "1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73  $CORE"' not in qualification:
         raise PolicyError("Official v83 release pairing must remain digest-pinned")
+
+
+def verify_native_candidate_gates(build: str, release: str) -> None:
+    """Every release rebuild must run the same native overflow and connected gates on its own JAR."""
+    start = "      - name: Resolve exact Paper 273 overflow probe API\\n"
+    build_end = "      - name: Upload canonical raw JAR artifact\\n"
+    release_end = "      - name: Recheck release JAR after native restart\\n"
+    def extract(workflow: str, end: str) -> str:
+        if workflow.count(start) != 1 or workflow.count(end) != 1:
+            raise PolicyError("Missing or duplicate candidate-native gate boundary")
+        begin, finish = workflow.index(start), workflow.index(end)
+        if begin >= finish:
+            raise PolicyError("Candidate-native gate is not before final artifact validation")
+        return workflow[begin:finish]
+    candidate = extract(build, build_end)
+    publisher = extract(release, release_end)
+    normalized = (publisher.replace("build/libs/${OUTPUT_NAME}", "dist/${OUTPUT_NAME}")
+                  .replace("name: release-paper-26.3-native-overflow-admission\\n",
+                           "name: paper-26.3-native-overflow-admission\\n")
+                  .replace("name: release-paper-26.3-connected-teleport\\n",
+                           "name: paper-26.3-connected-teleport\\n")
+                  .replace('-PprojectVersion="$VERSION"', "-PprojectVersion=1.0.11"))
+    if candidate != normalized:
+        raise PolicyError("Publisher and CI must run identical native candidate gates")
+    required = (
+        "python3 scripts/run_native_rocket_overflow.py",
+        "--mode fixed",
+        "--require-clean-runtime",
+        "python3 scripts/test_rocket_overflow_receipts.py",
+        "python3 -O scripts/test_rocket_overflow_receipts.py",
+        "npm ci --ignore-scripts --no-audit --no-fund",
+        "python3 scripts/run_native_teleport_permits.py",
+        "--bridge-dir .ci/teleport-bridge",
+        "--paper .ci/overflow/paper-26.3-273.jar",
+        "f7ee2e4f5bc9fd3fa93f4f5ae7e8a2292eb8adf8a0fbdbffbf880833bb4d7259",
+        "181f3aadbd172ddc1819e2114d0c2aeccc640f2f1adf6d92144bfbedf1a96e83",
+    )
+    for token in required:
+        if candidate.count(token) != 1:
+            raise PolicyError("Missing or duplicate native candidate requirement: " + token)
+    for token in ('--addon "dist/${OUTPUT_NAME}"',
+                  '--source-commit "$(git rev-parse HEAD)"',
+                  '--source-tree "$(git rev-parse HEAD^{tree})"',
+                  '--addon-sha256 "$(sha256sum "dist/${OUTPUT_NAME}" | cut -d\' \' -f1)"'):
+        if candidate.count(token) != 2:
+            raise PolicyError("Both native gates must bind the exact rebuilt artifact/source: " + token)
+    if "continue-on-error:" in candidate:
+        raise PolicyError("Candidate-native qualification cannot ignore failures")
+    conditions = re.findall(r"(?m)^        if: (.+)$", candidate)
+    if conditions != ["always()", "always()"]:
+        raise PolicyError("Only the two evidence-retention steps may be conditional")
+    if release.index(release_end) >= release.index("      - name: Publish a new release only"):
+        raise PolicyError("Candidate-native verification must precede publication")
 
 
 class ReleaseImmutabilityTest(unittest.TestCase):
@@ -222,6 +277,33 @@ class ReleaseImmutabilityTest(unittest.TestCase):
         with self.assertRaises(PolicyError):
             verify_policy(self.build, self.release.replace(
                 "1be90c31dd69f42c3508e81b5575d38c57cdc12a9aa03923cf4d6774d1dc5f73", "0"))
+
+    def test_native_candidate_gates_cannot_be_omitted_or_bypassed(self):
+        for token in ("python3 scripts/run_native_rocket_overflow.py",
+                      "python3 scripts/run_native_teleport_permits.py",
+                      "python3 -O scripts/test_rocket_overflow_receipts.py",
+                      "--require-clean-runtime", "--paper .ci/overflow/paper-26.3-273.jar"):
+            with self.subTest(token=token), self.assertRaises(PolicyError):
+                verify_native_candidate_gates(self.build.replace(token, "true"),
+                                              self.release.replace(token, "true"))
+
+    def test_publisher_native_gates_cannot_test_different_jar(self):
+        with self.assertRaises(PolicyError):
+            verify_native_candidate_gates(self.build, self.release.replace(
+                '--addon "build/libs/${OUTPUT_NAME}"', '--addon "previous.jar"'))
+
+    def test_native_candidate_gates_cannot_ignore_failure(self):
+        token = "      - name: Native connected teleport permission and saved-marker restart\\n"
+        for inject in ("        continue-on-error: true\\n", "        if: false\\n"):
+            with self.subTest(inject=inject), self.assertRaises(PolicyError):
+                verify_native_candidate_gates(self.build.replace(token, token + inject),
+                                              self.release.replace(token, token + inject))
+
+    def test_native_candidate_gates_cannot_use_stale_source(self):
+        token = '--source-commit "$(git rev-parse HEAD)"'
+        with self.assertRaises(PolicyError):
+            verify_native_candidate_gates(self.build.replace(token, "--source-commit old"),
+                                          self.release.replace(token, "--source-commit old"))
 
 if __name__ == "__main__":
     unittest.main()

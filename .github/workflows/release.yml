@@ -37,6 +37,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify immutable release policy before packaging
         run: |
@@ -182,6 +183,88 @@ jobs:
           path: .ci/evidence-candidate/
           if-no-files-found: warn
           include-hidden-files: true
+
+      - name: Resolve exact Paper 273 overflow probe API
+        run: ./gradlew compileJava --no-daemon -PslimefunCoreJar=.ci/Slimefun-Legacy4.1.83.jar -PpaperVersion=26.3.build.273-stable -PtargetJvm=25 -PprojectVersion="$VERSION"
+      - name: Native overflow admission and conditional recovery with immutable v83
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/run_native_rocket_overflow.py \
+            --mode fixed \
+            --work .ci/overflow \
+            --addon "build/libs/${OUTPUT_NAME}" \
+            --core .ci/Slimefun-Legacy4.1.83.jar \
+            --source-commit "$(git rev-parse HEAD)" \
+            --source-tree "$(git rev-parse HEAD^{tree})" \
+            --addon-sha256 "$(sha256sum "build/libs/${OUTPUT_NAME}" | cut -d' ' -f1)" \
+            --require-clean-runtime
+      - name: Reject corrupted native overflow receipts and unexpected log failures
+        run: |
+          python3 scripts/test_rocket_overflow_receipts.py \
+            --proof .ci/overflow/server/plugins/NativeRocketOverflowProbe \
+            --log .ci/overflow/evidence/server.log \
+            --evidence .ci/overflow-controls/normal.json
+          python3 -O scripts/test_rocket_overflow_receipts.py \
+            --proof .ci/overflow/server/plugins/NativeRocketOverflowProbe \
+            --log .ci/overflow/evidence/server.log \
+            --evidence .ci/overflow-controls/optimized.json
+      - name: Retain complete native overflow proof and failed state
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-paper-26.3-native-overflow-admission
+          path: |
+            .ci/overflow/
+            .ci/overflow-controls/
+            !.ci/overflow/paper-26.3-273.jar
+            !.ci/overflow/server/libraries/**
+            !.ci/overflow/server/versions/**
+            !.ci/overflow/server/cache/**
+          include-hidden-files: true
+          if-no-files-found: warn
+
+      - name: Set up pinned connected teleport client
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install locked disposable protocol client
+        working-directory: scripts/teleport-client
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Acquire checksum-pinned test-only protocol bridge
+        run: |
+          set -euo pipefail
+          mkdir -p .ci/teleport-bridge
+          curl -fL --retry 3 'https://github.com/ViaVersion/ViaVersion/releases/download/5.12.3/ViaVersion-5.12.3.jar' -o .ci/teleport-bridge/ViaVersion-5.12.3.jar
+          curl -fL --retry 3 'https://github.com/ViaVersion/ViaBackwards/releases/download/5.12.3/ViaBackwards-5.12.3.jar' -o .ci/teleport-bridge/ViaBackwards-5.12.3.jar
+          echo 'f7ee2e4f5bc9fd3fa93f4f5ae7e8a2292eb8adf8a0fbdbffbf880833bb4d7259  .ci/teleport-bridge/ViaVersion-5.12.3.jar' | sha256sum --check --strict
+          echo '181f3aadbd172ddc1819e2114d0c2aeccc640f2f1adf6d92144bfbedf1a96e83  .ci/teleport-bridge/ViaBackwards-5.12.3.jar' | sha256sum --check --strict
+      - name: Native connected teleport permission and saved-marker restart
+        timeout-minutes: 14
+        run: |
+          set -euo pipefail
+          python3 scripts/run_native_teleport_permits.py \
+            --work .ci/connected-teleport \
+            --bridge-dir .ci/teleport-bridge \
+            --paper .ci/overflow/paper-26.3-273.jar \
+            --addon "build/libs/${OUTPUT_NAME}" \
+            --core .ci/Slimefun-Legacy4.1.83.jar \
+            --source-commit "$(git rev-parse HEAD)" \
+            --source-tree "$(git rev-parse HEAD^{tree})" \
+            --addon-sha256 "$(sha256sum "build/libs/${OUTPUT_NAME}" | cut -d' ' -f1)"
+      - name: Retain connected teleport receipts and failed state
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-paper-26.3-connected-teleport
+          path: |
+            .ci/connected-teleport/
+            !.ci/connected-teleport/server/libraries/**
+            !.ci/connected-teleport/server/versions/**
+            !.ci/connected-teleport/server/cache/**
+          include-hidden-files: true
+          if-no-files-found: warn
 
       - name: Recheck release JAR after native restart
         shell: bash
