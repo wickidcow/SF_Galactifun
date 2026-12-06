@@ -581,6 +581,60 @@ class RocketRecoveryJournalTest {
         }
     }
 
+    @Test
+    void committedOutcomeRequiresAllPlannedAdmissionsAndDetectsMissingEvidenceAfterRestart() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var receipt = projectedReceipt(2);
+        journal.prepare(receipt);
+        byte[] original = Files.readAllBytes(pending(source));
+        assertThrows(IOException.class, () -> journal.recordOutcome(receipt, Outcome.COMMITTED_IN_MEMORY));
+        assertTrue(journal.readOutcome(receipt).isEmpty());
+        var first = UUID.randomUUID();
+        var second = UUID.randomUUID();
+        journal.recordOverflowIntent(receipt, 0, destination.world(), first, new byte[] {7});
+        assertThrows(IOException.class, () -> journal.recordOutcome(receipt, Outcome.COMMITTED_IN_MEMORY));
+        journal.recordOverflowAdmission(receipt, 0, destination.world(), first, new byte[] {7});
+        assertThrows(IOException.class, () -> journal.recordOutcome(receipt, Outcome.COMMITTED_IN_MEMORY));
+        journal.recordOverflowIntent(receipt, 1, destination.world(), second, new byte[] {7});
+        assertThrows(IOException.class, () -> journal.recordOutcome(receipt, Outcome.COMMITTED_IN_MEMORY));
+        assertTrue(journal.readOutcome(receipt).isEmpty());
+        journal.recordOverflowAdmission(receipt, 1, destination.world(), second, new byte[] {7});
+        journal.recordOutcome(receipt, Outcome.COMMITTED_IN_MEMORY);
+        var reopened = new RocketRecoveryJournal(directory);
+        assertEquals(Outcome.COMMITTED_IN_MEMORY, reopened.readOutcome(receipt).orElseThrow());
+        assertTrue(reopened.isReserved(destination));
+        String prefix = source.world() + "_" + source.x() + "_" + source.y() + "_" + source.z()
+                + "_" + receipt.attempt();
+        Path outcome = directory.resolve(prefix + ".outcome");
+        byte[] recordedOutcome = Files.readAllBytes(outcome);
+        Path admission = directory.resolve(prefix + "_overflow_1.admitted");
+        byte[] admitted = Files.readAllBytes(admission);
+        // Disposable corruption fixture: a validly checksummed outcome cannot stand alone.
+        Files.delete(admission);
+        assertThrows(IOException.class, () -> reopened.readOutcome(receipt));
+        assertThrows(IOException.class, reopened::inspectPending);
+        assertThrows(IOException.class, () -> reopened.isReserved(destination));
+        assertArrayEquals(original, Files.readAllBytes(pending(source)));
+        assertArrayEquals(recordedOutcome, Files.readAllBytes(outcome));
+        Files.write(admission, admitted, java.nio.file.StandardOpenOption.CREATE_NEW);
+        assertEquals(Outcome.COMMITTED_IN_MEMORY, reopened.readOutcome(receipt).orElseThrow());
+        assertTrue(reopened.isReserved(destination));
+    }
+
+    @Test
+    void partialOverflowEvidenceCanStillRecordNonCommitOutcomeWithoutUnlocking() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var receipt = projectedReceipt(2);
+        journal.prepare(receipt);
+        journal.recordOverflowIntent(receipt, 0, destination.world(), UUID.randomUUID(), new byte[] {7});
+        journal.recordOutcome(receipt, Outcome.UNCERTAIN);
+        var reopened = new RocketRecoveryJournal(directory);
+        assertEquals(Outcome.UNCERTAIN, reopened.readOutcome(receipt).orElseThrow());
+        assertTrue(reopened.isReserved(destination));
+        assertEquals(1, reopened.readOverflowEvidence(receipt).size());
+        assertFalse(reopened.readOverflowEvidence(receipt).getFirst().admitted());
+    }
+
     private static boolean prepare(RocketRecoveryJournal journal, Receipt receipt, CountDownLatch gate) throws Exception {
         gate.await();
         try {

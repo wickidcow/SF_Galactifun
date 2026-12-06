@@ -142,10 +142,14 @@ public final class RocketRecoveryJournal {
             for (Site site : occupiedSites(source, receipt.destination())) {
                 if (!reservedSites.add(site)) throw new IOException("Overlapping outstanding rocket recovery sites");
             }
-            Optional<Outcome> outcome = readOutcome(receipt);
+            Optional<Outcome> outcome = readOutcomeRecord(receipt);
             recognized.add(name);
             if (outcome.isPresent()) recognized.add(outcomePath(receipt).getFileName().toString());
-            for (OverflowEvidence evidence : inspectOverflow(receipt, names)) {
+            List<OverflowEvidence> overflow = inspectOverflow(receipt, names);
+            if (outcome.orElse(null) == Outcome.COMMITTED_IN_MEMORY) {
+                requireCompleteOverflow(receipt, overflow);
+            }
+            for (OverflowEvidence evidence : overflow) {
                 if (!overflowEntities.add(evidence.entity())) {
                     throw new IOException("Duplicate overflow entity identity across outstanding attempts");
                 }
@@ -289,6 +293,15 @@ public final class RocketRecoveryJournal {
             if (!Arrays.equals(prepared, readBounded(pending(expected.source())))) {
                 throw new IOException("Recovery receipt changed or belongs to another attempt");
             }
+            if (Files.exists(outcomePath(expected), LinkOption.NOFOLLOW_LINKS)) {
+                throw new java.nio.file.FileAlreadyExistsException(outcomePath(expected).toString());
+            }
+            // An in-memory commit cannot be recorded without every planned overflow
+            // admission. Uncertain/rollback results may legitimately have partial evidence.
+            if (outcome == Outcome.COMMITTED_IN_MEMORY) {
+                inspectIndex();
+                requireCompleteOverflow(expected, inspectOverflow(expected, entryNames()));
+            }
             byte[] body;
             try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
                 out.writeInt(MAGIC);
@@ -308,6 +321,25 @@ public final class RocketRecoveryJournal {
 
     /** Read-only result inspection. Missing is distinct from corrupt, and never authorizes unlocking. */
     public Optional<Outcome> readOutcome(Receipt expected) throws IOException {
+        synchronized (JOURNAL_LOCK) {
+            Optional<Outcome> result = readOutcomeRecord(expected);
+            if (result.orElse(null) == Outcome.COMMITTED_IN_MEMORY) {
+                Set<String> names = entryNames();
+                requireCompleteOverflow(expected, inspectOverflow(expected, names));
+                if (!names.equals(entryNames())) throw new IOException("Overflow evidence changed during inspection");
+            }
+            return result;
+        }
+    }
+
+    private static void requireCompleteOverflow(Receipt receipt, List<OverflowEvidence> evidence) throws IOException {
+        int expectedCount = RocketRecoveryImage.plannedOverflowCount(receipt.image);
+        if (evidence.size() != expectedCount || evidence.stream().anyMatch(entry -> !entry.admitted())) {
+            throw new IOException("Committed outcome lacks complete planned overflow admissions");
+        }
+    }
+
+    private Optional<Outcome> readOutcomeRecord(Receipt expected) throws IOException {
         synchronized (JOURNAL_LOCK) {
             requireDirectory();
             byte[] prepared = encode(expected);
