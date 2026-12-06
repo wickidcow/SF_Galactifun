@@ -7,6 +7,8 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 
@@ -128,6 +130,91 @@ class RocketRecoveryJournalTest {
         assertFalse(journal.hasPending(source));
         Files.move(nested, directory.resolve("displaced"));
         assertThrows(IOException.class, () -> journal.hasPending(source));
+    }
+
+    @Test
+    void startupInventoryValidatesEveryReceiptAndRetainsAllOutcomes() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var receipt = new Receipt(source, destination, UUID.randomUUID(), bytes);
+        var other = new Receipt(new Site(source.world(), 1, 2, 3), destination, UUID.randomUUID(), bytes);
+        assertTrue(journal.inspectPending().isEmpty());
+        journal.prepare(receipt);
+        journal.prepare(other);
+        journal.recordOutcome(receipt, Outcome.COMMITTED_IN_MEMORY);
+        var summaries = new RocketRecoveryJournal(directory).inspectPending();
+        assertEquals(2, summaries.size());
+        assertTrue(summaries.contains(new RocketRecoveryJournal.PendingSummary(
+                source, destination, receipt.attempt(), Optional.of(Outcome.COMMITTED_IN_MEMORY))));
+        assertTrue(summaries.contains(new RocketRecoveryJournal.PendingSummary(
+                other.source(), destination, other.attempt(), Optional.empty())));
+        assertTrue(journal.hasPending(source));
+        assertTrue(journal.hasPending(other.source()));
+        Files.write(pending(other.source()), new byte[] {1});
+        assertThrows(IOException.class, journal::inspectPending);
+        Files.delete(pending(other.source()));
+        Files.delete(pending(source)); // deliberately orphan the outcome on this disposable fixture
+        assertThrows(IOException.class, journal::inspectPending);
+    }
+
+    @Test
+    void unknownAndMisnamedEntriesFailStartupInspection() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        Path unknown = directory.resolve("unexpected");
+        Files.writeString(unknown, "unknown");
+        assertThrows(IOException.class, journal::inspectPending);
+        Files.delete(unknown);
+        Files.writeString(directory.resolve("not-a-site.pending"), "invalid");
+        assertThrows(IOException.class, journal::inspectPending);
+    }
+
+    @Test
+    void replacedDirectoryDoesNotSilentlyLoseReservationOnIdentityAwareFilesystem() throws Exception {
+        Path nested = directory.resolve("journal");
+        var journal = new RocketRecoveryJournal(nested);
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.readAttributes(nested,
+                java.nio.file.attribute.BasicFileAttributes.class).fileKey() != null);
+        journal.prepare(new Receipt(source, destination, UUID.randomUUID(), bytes));
+        Files.move(nested, directory.resolve("displaced"));
+        Files.createDirectory(nested);
+        assertThrows(IOException.class, () -> journal.hasPending(source));
+        assertThrows(IOException.class, journal::inspectPending);
+    }
+
+    @Test
+    void abruptIndependentJvmExitRetainsPreparedAndObservedOutcomeRecords() throws Exception {
+        for (String mode : new String[] {"prepared", "outcome", "partial"}) {
+            Path journalDir = Files.createDirectory(directory.resolve(mode));
+            var attempt = UUID.randomUUID();
+            String cp = Path.of(RocketRecoveryJournal.class.getProtectionDomain().getCodeSource().getLocation().toURI())
+                    + java.io.File.pathSeparator
+                    + Path.of(RocketRecoveryCrashFixture.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            Path log = directory.resolve(mode + ".log");
+            var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-cp", cp, RocketRecoveryCrashFixture.class.getName(), journalDir.toString(), mode,
+                    source.world().toString(), destination.world().toString(), attempt.toString())
+                    .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            try {
+                assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Crash fixture did not terminate");
+                assertEquals(73, process.exitValue(), Files.readString(log));
+            } finally {
+                if (process.isAlive()) process.destroyForcibly();
+            }
+            var journal = new RocketRecoveryJournal(journalDir);
+            assertTrue(journal.hasPending(source));
+            assertThrows(FileAlreadyExistsException.class,
+                    () -> journal.prepare(new Receipt(source, destination, UUID.randomUUID(), bytes)));
+            if (mode.equals("partial")) {
+                assertThrows(IOException.class, journal::inspectPending);
+            } else {
+                var actual = journal.readPending(source);
+                assertArrayEquals(bytes, actual.image());
+                assertEquals(attempt, actual.attempt());
+                assertEquals(destination, actual.destination());
+                assertEquals(mode.equals("outcome") ? Optional.of(Outcome.UNCERTAIN) : Optional.empty(),
+                        journal.readOutcome(actual));
+                assertEquals(1, journal.inspectPending().size());
+            }
+        }
     }
 
     private static boolean prepare(RocketRecoveryJournal journal, Receipt receipt, CountDownLatch gate) throws Exception {

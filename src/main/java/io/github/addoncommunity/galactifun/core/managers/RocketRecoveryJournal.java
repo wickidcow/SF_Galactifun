@@ -15,7 +15,12 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -27,6 +32,7 @@ public final class RocketRecoveryJournal {
     private static final int MAX_RECORD = MAX_IMAGE + 256;
     private static final int DIGEST_SIZE = 32;
     private final Path directory;
+    private final Object directoryKey;
 
     public record Site(UUID world, int x, int y, int z) {
         public Site {
@@ -59,10 +65,13 @@ public final class RocketRecoveryJournal {
     public RocketRecoveryJournal(Path directory) throws IOException {
         this.directory = directory.toAbsolutePath().normalize();
         Files.createDirectories(this.directory);
-        if (!Files.isDirectory(this.directory, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Invalid journal directory");
+        var attributes = Files.readAttributes(this.directory, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attributes.isDirectory()) throw new IOException("Invalid journal directory");
+        this.directoryKey = attributes.fileKey();
         // A platform that cannot force directory metadata must not admit a durable write.
         forceDirectory(this.directory);
         forceDirectory(this.directory.getParent());
+        requireDirectory();
     }
 
     private Path pending(Site source) {
@@ -70,8 +79,61 @@ public final class RocketRecoveryJournal {
     }
 
     private void requireDirectory() throws IOException {
-        if (!Files.readAttributes(directory, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).isDirectory()) {
-            throw new IOException("Recovery journal directory is unavailable");
+        var attributes = Files.readAttributes(directory, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attributes.isDirectory() || (directoryKey != null && !directoryKey.equals(attributes.fileKey()))) {
+            throw new IOException("Recovery journal directory is unavailable or was replaced");
+        }
+    }
+
+    /** The image is validated but not retained in the inventory of outstanding attempts. */
+    public record PendingSummary(Site source, Site destination, UUID attempt, Optional<Outcome> outcome) {}
+
+    /**
+     * Read-only startup inventory of outstanding attempts. Call only while admissions and
+     * outcome writes are quiescent. An unreadable, unknown or orphan record fails the entire
+     * inspection, never becoming an empty registry. An outcome never releases a reservation.
+     */
+    public List<PendingSummary> inspectPending() throws IOException {
+        Set<String> names = entryNames();
+        Set<String> recognized = new HashSet<>();
+        List<PendingSummary> summaries = new ArrayList<>();
+        for (String name : names) {
+            if (!name.endsWith(".pending")) continue;
+            Site source = parsePendingName(name);
+            Receipt receipt = readPending(source);
+            Optional<Outcome> outcome = readOutcome(receipt);
+            recognized.add(name);
+            if (outcome.isPresent()) recognized.add(outcomePath(receipt).getFileName().toString());
+            summaries.add(new PendingSummary(source, receipt.destination(), receipt.attempt(), outcome));
+        }
+        if (!recognized.equals(names) || !names.equals(entryNames())) {
+            throw new IOException("Unknown, orphaned or changing recovery journal entries");
+        }
+        return List.copyOf(summaries);
+    }
+
+    private Set<String> entryNames() throws IOException {
+        requireDirectory();
+        Set<String> names = new TreeSet<>();
+        try (var entries = Files.newDirectoryStream(directory)) {
+            for (Path entry : entries) names.add(entry.getFileName().toString());
+        } catch (java.nio.file.DirectoryIteratorException failure) {
+            throw failure.getCause();
+        }
+        requireDirectory();
+        return names;
+    }
+
+    private static Site parsePendingName(String name) throws IOException {
+        String[] fields = name.substring(0, name.length() - ".pending".length()).split("_", -1);
+        if (fields.length != 4) throw new IOException("Invalid pending filename");
+        try {
+            Site site = new Site(UUID.fromString(fields[0]), Integer.parseInt(fields[1]),
+                    Integer.parseInt(fields[2]), Integer.parseInt(fields[3]));
+            if (!name.equals(site.fileKey() + ".pending")) throw new IOException("Noncanonical pending filename");
+            return site;
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Invalid pending filename", failure);
         }
     }
 
@@ -170,7 +232,9 @@ public final class RocketRecoveryJournal {
             while (buffer.hasRemaining()) channel.write(buffer);
             channel.force(true);
         }
+        requireDirectory();
         forceDirectory(directory);
+        requireDirectory();
     }
 
     private static void forceDirectory(Path path) throws IOException {
