@@ -65,7 +65,8 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
 
     @Override public void onEnable() {
         Bukkit.getPluginManager().registerEvents(this, this);
-        Bukkit.getScheduler().runTaskLater(this, this::runCases, 60L);
+        Bukkit.getScheduler().runTaskLater(this,
+                Boolean.getBoolean("galactifun.overflow.restart") ? this::runRecoveryRestart : this::runCases, 60L);
     }
 
     private NamespacedKey key(String name) { return new NamespacedKey(this, name); }
@@ -205,8 +206,12 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
     }
 
     private void loadFixtureChunk(World world, int x, int z, Runnable continuation) {
+        loadFixtureChunk(world, x, z, true, continuation);
+    }
+
+    private void loadFixtureChunk(World world, int x, int z, boolean generate, Runnable continuation) {
         if (!Bukkit.isPrimaryThread()) throw new AssertionError("Native owner thread required");
-        world.getChunkAtAsync(x, z, true).whenComplete((chunk, failure) -> {
+        world.getChunkAtAsync(x, z, generate).whenComplete((chunk, failure) -> {
             Runnable owner = () -> {
                 try {
                     if (!Bukkit.isPrimaryThread()) throw new AssertionError("Native owner thread required");
@@ -566,11 +571,114 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             if (!(boolean) journalType.getMethod("hasPending", siteType).invoke(reopened, site))
                 throw new AssertionError("Journaled transfer lost pending reservation");
             write(name + ".json", Map.of("outcome", expectedOutcome, "overflow", expected, "pending", true, "verified", true));
+            write(name + "-saved-before.json", recoverySnapshot(name, rocket, destination, menu));
             if (name.equals("journal_success")) committedJournalDestination = destination;
             getLogger().info("NATIVE_JOURNALED_TRANSFER_VERIFIED " + name);
         } finally {
             activeCase = null;
         }
+    }
+
+    // A distinct server JVM reopens the same saved world and reads only existing chunks.
+    // No fixture seeding, replay, restoration, receipt replacement or source mutation.
+    private void runRecoveryRestart() {
+        try {
+            if (!Bukkit.isPrimaryThread()) throw new AssertionError("Native owner thread required");
+            Slimefun.getTickerTask().halt();
+            Plugin addon = Bukkit.getPluginManager().getPlugin("Galactifun");
+            if (addon == null || !addon.isEnabled()) throw new AssertionError("Galactifun unavailable on restart");
+            World world = Bukkit.getWorlds().get(0);
+            write("restart-environment.json", Map.of("paper", Bukkit.getVersion(), "addon", binary(addon),
+                    "core", binary(Slimefun.instance()), "ownerThread", Bukkit.isPrimaryThread(),
+                    "world", world.getUID().toString()));
+            verifyRecoveryRestartCase(addon, world, 0);
+        } catch (Throwable failure) {
+            getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
+        }
+    }
+
+    private void verifyRecoveryRestartCase(Plugin addon, World world, int position) {
+        String[] names = {"journal_success", "journal_cancel", "journal_outcome_conflict"};
+        int[] indices = {20, 22, 23};
+        if (position == names.length) {
+            world.removePluginChunkTickets(this);
+            Bukkit.getScheduler().runTaskLater(this,
+                    () -> getLogger().info("NATIVE_RECOVERY_SAVED_WORLD_COMPLETE cases=3"), 40L);
+            return;
+        }
+        String name = names[position];
+        int x = 2048 + 64 * indices[position];
+        loadFixtureChunk(world, x >> 4, 256 >> 4, false, () ->
+                loadFixtureChunk(world, (x + 16) >> 4, 256 >> 4, false, () -> {
+                    try {
+                        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+                        Block pad = world.getBlockAt(x, 80, 256);
+                        Block rocket = pad.getRelative(BlockFace.UP);
+                        Block destination = pad.getRelative(BlockFace.EAST, 16);
+                        controller.getChunkData(pad.getChunk());
+                        var padData = controller.getBlockData(pad.getLocation());
+                        if (padData == null || !"LAUNCH_PAD_CORE".equals(padData.getSfId()))
+                            throw new AssertionError("Saved recovery pad absent: " + name);
+                        if (!padData.isDataLoaded()) controller.loadBlockData(padData);
+                        var sourceData = controller.getBlockData(rocket.getLocation());
+                        if (sourceData != null && !sourceData.isDataLoaded()) controller.loadBlockData(sourceData);
+                        var menu = padData.getBlockMenu();
+                        if (menu == null) throw new AssertionError("Saved recovery menu absent: " + name);
+                        ClassLoader loader = addon.getClass().getClassLoader();
+                        Class<?> journalType = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryJournal");
+                        Class<?> siteType = loader.loadClass(journalType.getName() + "$Site");
+                        Object journal = journalType.getConstructor(Path.class).newInstance(getDataFolder().toPath().resolve(name));
+                        Object site = siteType.getConstructor(UUID.class, int.class, int.class, int.class)
+                                .newInstance(world.getUID(), x, 81, 256);
+                        if (!(boolean) journalType.getMethod("hasPending", siteType).invoke(journal, site))
+                            throw new AssertionError("Saved pending reservation absent: " + name);
+                        if (name.equals("journal_outcome_conflict"))
+                            expectJournalIoFailure(journalType.getMethod("inspectPending"), journal);
+                        else journalType.getMethod("inspectPending").invoke(journal);
+                        Map<String, Object> actual = recoverySnapshot(name, rocket, destination, menu);
+                        write(name + "-saved-after.json", actual);
+                        var before = com.google.gson.JsonParser.parseString(Files.readString(getDataFolder().toPath().resolve(name + "-saved-before.json")));
+                        var after = com.google.gson.JsonParser.parseString(Files.readString(getDataFolder().toPath().resolve(name + "-saved-after.json")));
+                        if (!before.equals(after)) throw new AssertionError("Saved physical state or journal differs: " + name);
+                        getLogger().info("NATIVE_RECOVERY_SAVED_WORLD_VERIFIED " + name);
+                        Bukkit.getScheduler().runTaskLater(this,
+                                () -> verifyRecoveryRestartCase(addon, world, position + 1), 5L);
+                    } catch (Throwable failure) {
+                        getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
+                    }
+                }));
+    }
+
+    private Map<String, Object> recoverySnapshot(String name, Block rocket, Block destination,
+            me.mrCookieSlime.Slimefun.api.inventory.BlockMenu menu) throws Exception {
+        if (!Bukkit.isPrimaryThread()) throw new AssertionError("Native owner thread required");
+        Block pad = rocket.getRelative(BlockFace.DOWN);
+        Chest chest = (Chest) destination.getState();
+        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+        var source = controller.getBlockData(rocket.getLocation());
+        var row = new LinkedHashMap<String, Object>();
+        row.put("world", rocket.getWorld().getUID().toString());
+        row.put("source", List.of(rocket.getX(), rocket.getY(), rocket.getZ()));
+        row.put("landing", List.of(destination.getX(), destination.getY(), destination.getZ()));
+        row.put("sourceBlock", rocket.getBlockData().getAsString());
+        row.put("sourceId", source == null ? null : source.getSfId());
+        row.put("sourceData", source == null ? null : Map.copyOf(source.getAllData()));
+        if (rocket.getState() instanceof Skull skull) {
+            row.put("sourcePdc", Base64.getEncoder().encodeToString(skull.getPersistentDataContainer().serializeToBytes()));
+            row.put("sourceProfile", profile(skull));
+        }
+        row.put("padBlock", pad.getBlockData().getAsString());
+        List<Map<String, Object>> cargo = new ArrayList<>();
+        for (int slot = 0; slot < 36; slot++) cargo.add(stack(menu.getItemInSlot(slot)));
+        row.put("cargo", cargo);
+        row.put("fuel", stack(menu.getItemInSlot(49)));
+        row.put("padMarker", stack(menu.getItemInSlot(36)));
+        row.put("landingBlock", destination.getBlockData().getAsString());
+        row.put("landingName", chest.customName() == null ? null : net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson().serialize(chest.customName()));
+        row.put("landingPdc", Base64.getEncoder().encodeToString(chest.getPersistentDataContainer().serializeToBytes()));
+        row.put("landingSlots", stacks(chest.getBlockInventory().getStorageContents()));
+        row.put("journal", journalDigests(getDataFolder().toPath().resolve(name)));
+        return row;
     }
 
     // A second real rocket uses the first attempt's committed chest and reopened journal.

@@ -276,9 +276,82 @@ def main():
             and environment['addon']['version'] == '1.0.11' and environment['core']['version'] == '4.1.83'
             and environment['paper'] == '26.3-273-f9a9898 (MC: 26.3)', 'Actual native environment/input mismatch')
     require(all(sha(source / name) == expected for name, expected in freeze['sources'].items()), 'Source changed after freeze')
+    restart = None
+    # Only the exact clean-source fixed lane uses the new saved-world gate.
+    # Historical baseline/candidate receipts and the original first-boot gate are unchanged.
+    if args.mode == 'fixed' and args.source_commit is not None:
+        ACTIVE_PHASE = 'saved-world-restart'
+        probe = plugins / 'NativeRocketOverflowProbe'
+        names = ('journal_success', 'journal_cancel', 'journal_outcome_conflict')
+        original = {}
+        for name in names:
+            before = probe / (name + '-saved-before.json')
+            require(before.is_file(), 'Missing initial saved-state receipt: ' + name)
+            original[str(before.relative_to(probe))] = sha(before)
+            for record in sorted((probe / name).iterdir()):
+                require(record.is_file() and not record.is_symlink(), 'Unexpected journal entry')
+                original[str(record.relative_to(probe))] = sha(record)
+        restart_log = evidence / 'restart-server.log'
+        restart_marker = 'NATIVE_RECOVERY_SAVED_WORLD_COMPLETE cases=3'
+        restart_command = command[:3] + ['-Dgalactifun.overflow.restart=true'] + command[3:]
+        process = None
+        with restart_log.open('wb') as log:
+            try:
+                process = subprocess.Popen(restart_command, cwd=server, stdin=subprocess.PIPE, stdout=log,
+                                           stderr=subprocess.STDOUT)
+                deadline = time.monotonic() + 240
+                while process.poll() is None and time.monotonic() < deadline:
+                    output = restart_log.read_text(errors='replace')
+                    if restart_marker in output or 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' in output:
+                        break
+                    time.sleep(0.5)
+                if process.poll() is None:
+                    process.stdin.write(b'stop\n')
+                    process.stdin.flush()
+                    try: process.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=15)
+                        raise RuntimeError('Saved-world restart server did not stop normally')
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=15)
+        output = restart_log.read_text(errors='replace')
+        require(process.returncode == 0 and output.count(restart_marker) == 1
+                and 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' not in output,
+                'Saved-world restart did not qualify')
+        restart_logs = inspect_log(output, {}, True)
+        require_clean_log(restart_logs)
+        require(all(output.count('NATIVE_RECOVERY_SAVED_WORLD_VERIFIED ' + name) == 1 for name in names),
+                'Missing or duplicate saved-world markers')
+        observed = json.loads((probe / 'restart-environment.json').read_text())
+        require(observed['ownerThread'] is True and observed['paper'] == environment['paper']
+                and observed['addon']['sha256'] == freeze['addon_sha256']
+                and observed['core']['sha256'] == freeze['core_sha256'], 'Restart input differs')
+        actual = {}
+        for name in names:
+            before = json.loads((probe / (name + '-saved-before.json')).read_text())
+            after = json.loads((probe / (name + '-saved-after.json')).read_text())
+            require(before == after and before['world'] == observed['world']
+                    and len(before['cargo']) == 36 and len(before['landingSlots']) == 27
+                    and before['fuel'] is not None and before['padMarker'] is not None
+                    and before['journal'], 'Saved physical or journal state differs: ' + name)
+            actual[name] = sha(probe / (name + '-saved-after.json'))
+            require(set(p.name for p in (probe / name).iterdir()) == set(before['journal']),
+                    'Journal entry set changed: ' + name)
+        require(all(sha(probe / path) == digest for path, digest in original.items()),
+                'Original saved-state receipts or journal bytes changed on restart')
+        require((plugins / 'Galactifun/stargates.yml').read_bytes() == gates, 'Saved gate bytes changed on restart')
+        restart = {'cases': list(names), 'process_exit': process.returncode,
+                   'log_sha256': sha(restart_log), 'log_review': restart_logs,
+                   'original_receipts': original, 'observed_receipts': actual,
+                   'scope': 'normal stopped-world restart; no abrupt crash, entity persistence or automatic recovery claim'}
+        (evidence / 'saved-world-restart-review.json').write_text(json.dumps(restart, indent=2) + '\n')
     ACTIVE_PHASE = 'independent-native-oracle'
     result = (reader.review if args.mode == 'baseline' else reader.review_fixed)(plugins / 'NativeRocketOverflowProbe')
-    result.update({'inputs': freeze, 'process_exit': process.returncode, 'full_log_sha256': sha(log_path),
+    result.update({'inputs': freeze, 'process_exit': 0, 'full_log_sha256': sha(log_path),
+                   'saved_world_restart': restart,
                    'helper_sha256': sha(plugins / 'NativeRocketOverflowProbe.jar'), 'log_review': logs,
                    'saved_world_and_database_retained': True})
     (evidence / (args.mode + '-review.json')).write_text(json.dumps(result, indent=2) + '\n')
