@@ -136,7 +136,8 @@ class RocketRecoveryJournalTest {
     void startupInventoryValidatesEveryReceiptAndRetainsAllOutcomes() throws Exception {
         var journal = new RocketRecoveryJournal(directory);
         var receipt = new Receipt(source, destination, UUID.randomUUID(), bytes);
-        var other = new Receipt(new Site(source.world(), 1, 2, 3), destination, UUID.randomUUID(), bytes);
+        var other = new Receipt(new Site(source.world(), 1, 2, 3),
+                new Site(destination.world(), 1, 2, 3), UUID.randomUUID(), bytes);
         assertTrue(journal.inspectPending().isEmpty());
         journal.prepare(receipt);
         journal.prepare(other);
@@ -154,6 +155,81 @@ class RocketRecoveryJournalTest {
         Files.delete(pending(other.source()));
         Files.delete(pending(source)); // deliberately orphan the outcome on this disposable fixture
         assertThrows(IOException.class, journal::inspectPending);
+    }
+
+    @Test
+    void crossSiteReservationsSurviveOutcomeAndRejectConflictingAdmissions() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var receipt = new Receipt(source, destination, UUID.randomUUID(), bytes);
+        var pad = new Site(source.world(), source.x(), source.y() - 1, source.z());
+        var unrelated = new Site(source.world(), 10, 20, 30);
+        var otherDestination = new Site(destination.world(), 12, 34, 56);
+        journal.prepare(receipt);
+        journal.recordOutcome(receipt, Outcome.COMMITTED_IN_MEMORY);
+        var reopened = new RocketRecoveryJournal(directory);
+        for (Site site : java.util.List.of(source, pad, destination)) {
+            assertTrue(reopened.isReserved(site));
+            assertThrows(FileAlreadyExistsException.class, () -> reopened.prepare(
+                    new Receipt(unrelated, site, UUID.randomUUID(), bytes)));
+            assertThrows(FileAlreadyExistsException.class, () -> reopened.prepare(
+                    new Receipt(site, otherDestination, UUID.randomUUID(), bytes)));
+        }
+        var aboveDestination = new Site(destination.world(), destination.x(), destination.y() + 1, destination.z());
+        assertThrows(FileAlreadyExistsException.class, () -> reopened.prepare(
+                new Receipt(aboveDestination, otherDestination, UUID.randomUUID(), bytes)));
+        assertThrows(IOException.class, () -> reopened.prepare(
+                new Receipt(unrelated, otherDestination, receipt.attempt(), bytes)));
+        assertFalse(reopened.isReserved(unrelated));
+        assertThrows(IOException.class, () -> reopened.prepare(
+                new Receipt(unrelated, unrelated, UUID.randomUUID(), bytes)));
+        reopened.prepare(new Receipt(unrelated, otherDestination, UUID.randomUUID(), bytes));
+        assertEquals(2, reopened.inspectPending().size());
+        assertArrayEquals(bytes, reopened.readPending(source).image());
+    }
+
+    @Test
+    void competingDifferentSourcesForSameDestinationAdmitExactlyOne() throws Exception {
+        var first = new RocketRecoveryJournal(directory);
+        var second = new RocketRecoveryJournal(directory);
+        var gate = new CountDownLatch(1);
+        var other = new Site(source.world(), 10, 20, 30);
+        var a = new Receipt(source, destination, UUID.randomUUID(), bytes);
+        var b = new Receipt(other, destination, UUID.randomUUID(), new byte[] {9});
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var x = executor.submit(() -> prepare(first, a, gate));
+            var y = executor.submit(() -> prepare(second, b, gate));
+            gate.countDown();
+            boolean acceptedA = x.get();
+            boolean acceptedB = y.get();
+            assertNotEquals(acceptedA, acceptedB);
+            assertEquals(1, first.inspectPending().size());
+            assertEquals(acceptedA, first.hasPending(source));
+            assertEquals(acceptedB, first.hasPending(other));
+            assertTrue(second.isReserved(destination));
+        }
+    }
+
+    @Test
+    void conflictingLegacyRecordsAndCorruptForeignReceiptsFailClosed() throws Exception {
+        Path main = Files.createDirectory(directory.resolve("main"));
+        Path independent = Files.createDirectory(directory.resolve("independent"));
+        var journal = new RocketRecoveryJournal(main);
+        var otherJournal = new RocketRecoveryJournal(independent);
+        var other = new Site(source.world(), 10, 20, 30);
+        var fresh = new Site(source.world(), 40, 50, 60);
+        var remote = new Site(destination.world(), 12, 34, 56);
+        journal.prepare(new Receipt(source, destination, UUID.randomUUID(), bytes));
+        otherJournal.prepare(new Receipt(other, destination, UUID.randomUUID(), bytes));
+        Path conflict = main.resolve(pending(other).getFileName());
+        Files.copy(independent.resolve(conflict.getFileName()), conflict);
+        assertThrows(IOException.class, journal::inspectPending);
+        assertThrows(IOException.class, () -> journal.isReserved(fresh));
+        assertThrows(IOException.class, () -> journal.prepare(new Receipt(fresh, remote, UUID.randomUUID(), bytes)));
+        assertFalse(journal.hasPending(fresh));
+        Files.write(conflict, new byte[] {1});
+        assertThrows(IOException.class, () -> journal.prepare(new Receipt(fresh, remote, UUID.randomUUID(), bytes)));
+        assertFalse(journal.hasPending(fresh));
+        assertTrue(journal.hasPending(other));
     }
 
     @Test

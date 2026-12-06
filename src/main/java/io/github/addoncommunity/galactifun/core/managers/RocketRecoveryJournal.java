@@ -32,6 +32,8 @@ public final class RocketRecoveryJournal {
     private static final int MAX_RECORD = MAX_IMAGE + 256;
     private static final int DIGEST_SIZE = 32;
     private static final int OVERFLOW_MAGIC = 0x47464f31;
+    // One plugin classloader admits at most one new receipt at a time, even across journal instances.
+    private static final Object ADMISSION_LOCK = new Object();
     private final Path directory;
     private final Object directoryKey;
 
@@ -98,10 +100,16 @@ public final class RocketRecoveryJournal {
         Set<String> names = entryNames();
         Set<String> recognized = new HashSet<>();
         List<PendingSummary> summaries = new ArrayList<>();
+        Set<Site> reservedSites = new HashSet<>();
+        Set<UUID> attempts = new HashSet<>();
         for (String name : names) {
             if (!name.endsWith(".pending")) continue;
             Site source = parsePendingName(name);
             Receipt receipt = readPending(source);
+            if (!attempts.add(receipt.attempt())) throw new IOException("Duplicate outstanding recovery attempt");
+            for (Site site : occupiedSites(source, receipt.destination())) {
+                if (!reservedSites.add(site)) throw new IOException("Overlapping outstanding rocket recovery sites");
+            }
             Optional<Outcome> outcome = readOutcome(receipt);
             recognized.add(name);
             if (outcome.isPresent()) recognized.add(outcomePath(receipt).getFileName().toString());
@@ -156,9 +164,49 @@ public final class RocketRecoveryJournal {
         }
     }
 
-    /** Must succeed before any physical debit. Existing or partially written evidence is never replaced. */
+    private static Set<Site> occupiedSites(Site source, Site destination) throws IOException {
+        Set<Site> sites = new HashSet<>();
+        sites.add(source);
+        if (source.y() != Integer.MIN_VALUE) {
+            sites.add(new Site(source.world(), source.x(), source.y() - 1, source.z()));
+        }
+        if (!sites.add(destination)) throw new IOException("Rocket destination overlaps source or launch pad");
+        return sites;
+    }
+
+    /** Read-only, fail-closed check of source, physical pad and landing sites. Outcomes do not unlock. */
+    public boolean isReserved(Site site) throws IOException {
+        Objects.requireNonNull(site);
+        for (PendingSummary summary : inspectPending()) {
+            if (occupiedSites(summary.source(), summary.destination()).contains(site)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Must succeed before any physical debit. Serialize admission within this plugin classloader,
+     * including distinct journal instances. Cross-process writers are not supported.
+     * Existing or partially written evidence is never replaced.
+     */
     public void prepare(Receipt receipt) throws IOException {
-        writeOnce(pending(receipt.source()), encode(receipt));
+        Objects.requireNonNull(receipt);
+        synchronized (ADMISSION_LOCK) {
+            if (hasPending(receipt.source())) {
+                throw new java.nio.file.FileAlreadyExistsException(pending(receipt.source()).toString());
+            }
+            Set<Site> requested = occupiedSites(receipt.source(), receipt.destination());
+            for (PendingSummary summary : inspectPending()) {
+                for (Site site : occupiedSites(summary.source(), summary.destination())) {
+                    if (requested.contains(site)) {
+                        throw new java.nio.file.FileAlreadyExistsException("Recovery site already reserved: " + site);
+                    }
+                }
+                if (summary.attempt().equals(receipt.attempt())) {
+                    throw new IOException("Recovery attempt identity already exists");
+                }
+            }
+            writeOnce(pending(receipt.source()), encode(receipt));
+        }
     }
 
     public Receipt readPending(Site source) throws IOException {
