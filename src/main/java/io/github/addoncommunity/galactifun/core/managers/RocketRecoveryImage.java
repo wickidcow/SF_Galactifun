@@ -1,0 +1,157 @@
+package io.github.addoncommunity.galactifun.core.managers;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+
+/** Versioned opaque native images. This codec never replays or deserializes Bukkit items. */
+public final class RocketRecoveryImage {
+    private static final int MAGIC = 0x47464931;
+    private static final int MAX_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_CARGO = 54;
+    private static final int MAX_OVERFLOW = 1024;
+
+    private RocketRecoveryImage() {}
+
+    public record Slot(int index, byte[] item) {
+        public Slot {
+            if (index < 0 || index >= 54) throw new IllegalArgumentException("Invalid physical slot");
+            item = copy(item);
+        }
+
+        @Override
+        public byte[] item() {
+            return item.clone();
+        }
+    }
+
+    public record Image(byte[] source, byte[] pad, byte[] landing, List<Slot> cargo,
+                        List<Slot> before, List<Slot> after, List<byte[]> overflow) {
+        public Image {
+            source = required(source);
+            pad = required(pad);
+            landing = required(landing);
+            cargo = slots(cargo);
+            before = slots(before);
+            after = slots(after);
+            if (before.isEmpty() || before.size() % 9 != 0 || before.size() != after.size()) {
+                throw new IllegalArgumentException("Invalid landing slot count");
+            }
+            for (int i = 0; i < before.size(); i++) {
+                if (before.get(i).index() != i || after.get(i).index() != i) {
+                    throw new IllegalArgumentException("Landing images must include every physical slot in order");
+                }
+            }
+            if (overflow.size() > MAX_OVERFLOW) throw new IllegalArgumentException("Too many overflow items");
+            long size = 4L + 3 * 4 + 4L * 4 + source.length + pad.length + landing.length;
+            for (var group : List.of(cargo, before, after)) {
+                for (Slot slot : group) size += 8L + slot.item.length;
+            }
+            for (byte[] item : overflow) {
+                if (Objects.requireNonNull(item).length == 0) throw new IllegalArgumentException("Missing overflow image");
+                size += 4L + item.length;
+            }
+            if (size > MAX_BYTES) throw new IllegalArgumentException("Recovery image too large");
+            overflow = overflow.stream().map(RocketRecoveryImage::required).toList();
+        }
+
+        @Override public byte[] source() { return source.clone(); }
+        @Override public byte[] pad() { return pad.clone(); }
+        @Override public byte[] landing() { return landing.clone(); }
+        @Override public List<byte[]> overflow() { return overflow.stream().map(byte[]::clone).toList(); }
+    }
+
+    public static byte[] encode(Image image) throws IOException {
+        var buffer = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(buffer)) {
+            out.writeInt(MAGIC);
+            write(out, image.source);
+            write(out, image.pad);
+            write(out, image.landing);
+            writeSlots(out, image.cargo);
+            writeSlots(out, image.before);
+            writeSlots(out, image.after);
+            out.writeInt(image.overflow.size());
+            for (byte[] item : image.overflow) write(out, item);
+        }
+        return buffer.toByteArray();
+    }
+
+    public static Image decode(byte[] bytes) throws IOException {
+        if (bytes.length > MAX_BYTES) throw new IOException("Recovery image too large");
+        try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            if (in.readInt() != MAGIC) throw new IOException("Unknown recovery image version");
+            byte[] source = read(in);
+            byte[] pad = read(in);
+            byte[] landing = read(in);
+            List<Slot> cargo = readSlots(in);
+            List<Slot> before = readSlots(in);
+            List<Slot> after = readSlots(in);
+            int count = count(in, MAX_OVERFLOW);
+            List<byte[]> overflow = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) overflow.add(read(in));
+            if (in.available() != 0) throw new IOException("Trailing recovery image data");
+            return new Image(source, pad, landing, cargo, before, after, overflow);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid recovery image", invalid);
+        }
+    }
+
+    private static List<Slot> slots(List<Slot> values) {
+        if (values.size() > MAX_CARGO) throw new IllegalArgumentException("Too many physical slots");
+        var seen = new HashSet<Integer>();
+        for (Slot slot : values) {
+            if (!seen.add(slot.index())) throw new IllegalArgumentException("Duplicate physical slot");
+        }
+        return List.copyOf(values);
+    }
+
+    private static byte[] copy(byte[] bytes) {
+        Objects.requireNonNull(bytes);
+        if (bytes.length > MAX_BYTES) throw new IllegalArgumentException("Native image too large");
+        return bytes.clone();
+    }
+
+    private static byte[] required(byte[] bytes) {
+        if (Objects.requireNonNull(bytes).length == 0) throw new IllegalArgumentException("Missing native image");
+        return copy(bytes);
+    }
+
+    private static void write(DataOutputStream out, byte[] bytes) throws IOException {
+        out.writeInt(bytes.length);
+        out.write(bytes);
+    }
+
+    private static byte[] read(DataInputStream in) throws IOException {
+        int length = count(in, MAX_BYTES);
+        if (length > in.available()) throw new IOException("Truncated native image");
+        return in.readNBytes(length);
+    }
+
+    private static int count(DataInputStream in, int max) throws IOException {
+        int count = in.readInt();
+        if (count < 0 || count > max) throw new IOException("Invalid recovery image count");
+        return count;
+    }
+
+    private static void writeSlots(DataOutputStream out, List<Slot> slots) throws IOException {
+        out.writeInt(slots.size());
+        for (Slot slot : slots) {
+            out.writeInt(slot.index());
+            write(out, slot.item);
+        }
+    }
+
+    private static List<Slot> readSlots(DataInputStream in) throws IOException {
+        int count = count(in, MAX_CARGO);
+        List<Slot> slots = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) slots.add(new Slot(in.readInt(), read(in)));
+        return slots;
+    }
+}

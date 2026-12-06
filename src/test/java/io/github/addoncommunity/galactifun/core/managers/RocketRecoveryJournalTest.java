@@ -100,6 +100,36 @@ class RocketRecoveryJournalTest {
                 new byte[16 * 1024 * 1024 + 1]));
     }
 
+    @Test
+    void outcomeInspectionRejectsCorruptionAndNeverUnlocks() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var receipt = new Receipt(source, destination, UUID.randomUUID(), bytes);
+        journal.prepare(receipt);
+        assertTrue(journal.readOutcome(receipt).isEmpty());
+        journal.recordOutcome(receipt, Outcome.ROLLED_BACK_IN_MEMORY);
+        assertEquals(Outcome.ROLLED_BACK_IN_MEMORY, journal.readOutcome(receipt).orElseThrow());
+        Path outcome = directory.resolve(source.world() + "_" + source.x() + "_" + source.y() + "_" + source.z()
+                + "_" + receipt.attempt() + ".outcome");
+        byte[] original = Files.readAllBytes(outcome);
+        for (int length = 0; length < original.length; length++) {
+            Files.write(outcome, java.util.Arrays.copyOf(original, length));
+            assertThrows(IOException.class, () -> journal.readOutcome(receipt));
+        }
+        Files.write(outcome, original);
+        assertTrue(new RocketRecoveryJournal(directory).hasPending(source));
+        assertThrows(IOException.class, () -> journal.readOutcome(
+                new Receipt(source, destination, UUID.randomUUID(), bytes)));
+    }
+
+    @Test
+    void vanishedJournalDirectoryIsNotAnAbsentReservation() throws Exception {
+        Path nested = directory.resolve("journal");
+        var journal = new RocketRecoveryJournal(nested);
+        assertFalse(journal.hasPending(source));
+        Files.move(nested, directory.resolve("displaced"));
+        assertThrows(IOException.class, () -> journal.hasPending(source));
+    }
+
     private static boolean prepare(RocketRecoveryJournal journal, Receipt receipt, CountDownLatch gate) throws Exception {
         gate.await();
         try {

@@ -10,3 +10,11 @@ Before runtime integration:
 - Reconcile on restart without replay/refund by default. Provide explicit operator inspection and evidence-bound resolution, including a safe normal success path without leaving every launch permanently locked. Do not delete the original receipt automatically.
 - Test real native crash/restart at each physical boundary, corrupt/partial writes, original data, overflow pickup, destination changes, and platforms including Windows. Strict directory force may be unsupported on some platforms; do not weaken it silently. The current primitive assumes an administrator-controlled journal directory with an existing trusted parent, not a concurrent external filesystem writer or guaranteed survival of arbitrary power loss.
 - Full connected rocket path, historical world proof, Folia and v84 publication remain held.
+
+## Structured recovery image and read-only result inspection
+
+The GFI1 envelope preserves opaque native source/pad/landing images, indexed original physical cargo slots, every before/after landing slot in order (including explicit empty slots), and planned overflow item images. It rejects duplicate slots, incomplete landing layouts, unknown versions, truncation, trailing bytes and payloads above the journal limit. Zero-length slot bytes mean empty; the other image fields are required. The outer GFR1 journal checksum binds the entire image. Native encoders must still capture exact skull/profile/PDC/SF data, pad identity, actual cargo slot set, destination identity and overflow entity admissions; opaque byte round trips alone do not prove this.
+
+Read-only outcome inspection validates both the exact pending receipt and the outcome's checksum, attempt UUID, enum value and digest binding. Missing results are distinct from malformed results; even a verified in-memory outcome never authorizes automatic release. A journal directory that vanishes during the process is an error, not an empty reservation registry. This is not protection against an administrator removing/replacing the entire journal between boots.
+
+The new envelope and outcome reader remain unwired to live launches; no production reservation or recovery policy changes in this revision.

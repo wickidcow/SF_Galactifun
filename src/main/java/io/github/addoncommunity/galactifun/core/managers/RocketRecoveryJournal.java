@@ -17,6 +17,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Write-once recovery evidence. An outcome is not proof that independent world stores were saved. */
@@ -68,12 +69,20 @@ public final class RocketRecoveryJournal {
         return directory.resolve(source.fileKey() + ".pending");
     }
 
+    private void requireDirectory() throws IOException {
+        if (!Files.readAttributes(directory, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).isDirectory()) {
+            throw new IOException("Recovery journal directory is unavailable");
+        }
+    }
+
     /** Even a truncated file or symlink is pending, never an absent reservation. */
     public boolean hasPending(Site source) throws IOException {
+        requireDirectory();
         try {
             Files.readAttributes(pending(source), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             return true;
         } catch (NoSuchFileException missing) {
+            requireDirectory();
             return false;
         }
     }
@@ -84,6 +93,7 @@ public final class RocketRecoveryJournal {
     }
 
     public Receipt readPending(Site source) throws IOException {
+        requireDirectory();
         byte[] bytes = readBounded(pending(source));
         byte[] body = verify(bytes);
         try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
@@ -101,6 +111,7 @@ public final class RocketRecoveryJournal {
 
     /** Records a single observed result without clearing the pending receipt or permitting replay. */
     public void recordOutcome(Receipt expected, Outcome outcome) throws IOException {
+        requireDirectory();
         Objects.requireNonNull(outcome);
         byte[] prepared = encode(expected);
         if (!Arrays.equals(prepared, readBounded(pending(expected.source())))) {
@@ -115,10 +126,44 @@ public final class RocketRecoveryJournal {
             out.flush();
             body = buffer.toByteArray();
         }
-        writeOnce(directory.resolve(expected.source().fileKey() + "_" + expected.attempt() + ".outcome"), checked(body));
+        writeOnce(outcomePath(expected), checked(body));
+    }
+
+    private Path outcomePath(Receipt receipt) {
+        return directory.resolve(receipt.source().fileKey() + "_" + receipt.attempt() + ".outcome");
+    }
+
+    /** Read-only result inspection. Missing is distinct from corrupt, and never authorizes unlocking. */
+    public Optional<Outcome> readOutcome(Receipt expected) throws IOException {
+        requireDirectory();
+        byte[] prepared = encode(expected);
+        if (!Arrays.equals(prepared, readBounded(pending(expected.source())))) {
+            throw new IOException("Recovery receipt changed or belongs to another attempt");
+        }
+        Path path = outcomePath(expected);
+        try {
+            Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException missing) {
+            requireDirectory();
+            return Optional.empty();
+        }
+        byte[] body = verify(readBounded(path));
+        try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
+            if (in.readInt() != MAGIC || !expected.attempt().equals(readUuid(in))) {
+                throw new IOException("Invalid recovery outcome identity");
+            }
+            Outcome outcome = Outcome.valueOf(in.readUTF());
+            if (in.available() != DIGEST_SIZE || !MessageDigest.isEqual(digest(prepared), in.readNBytes(DIGEST_SIZE))) {
+                throw new IOException("Recovery outcome does not bind the prepared receipt");
+            }
+            return Optional.of(outcome);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Unknown recovery outcome", invalid);
+        }
     }
 
     private void writeOnce(Path path, byte[] bytes) throws IOException {
+        requireDirectory();
         try (var channel = FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE,
                 LinkOption.NOFOLLOW_LINKS)) {
             var buffer = ByteBuffer.wrap(bytes);
