@@ -160,6 +160,10 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             int index = 0;
             for (String name : cases) runCase(addon, world, name,
                     name.equals("cancel_later") ? 2 : name.equals("cancel_first") || name.equals("late_uncancel") ? 1 : 0, index++);
+            if (!System.getProperty("galactifun.overflow.mode", "fixed").equals("baseline")) {
+                runCase(addon, world, "journal_success", 0, index++);
+                runCase(addon, world, "journal_cancel", 2, index++);
+            }
             getLogger().info("NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=" + cases.size() + " actualFinishLaunch=true");
         } catch (Throwable failure) {
             getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
@@ -283,6 +287,10 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         expectedDelivery.add(rocketItem.getItem().clone());
         expectedDelivery.addAll(cargo);
         row.put("expectedDelivery", expectedDelivery.stream().map(NativeRocketOverflowProbe::stack).toList());
+        if (name.startsWith("journal_")) {
+            verifyJournaledTransfer(loader, name, rocket, destination, inventory, menu, cargo, expectedDelivery, cancelled, foreignEntity);
+            return;
+        }
         if (!System.getProperty("galactifun.overflow.mode", "fixed").equals("baseline")) {
             row.put("recoveryCapture", verifyRecoveryCapture(loader, rocket, pad, destination, inventory, menu,
                     expectedDelivery.subList(0, 2), expectedDelivery));
@@ -354,6 +362,92 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         write(name + ".json", row);
         if (invocationFailure != null) throw new IllegalStateException("Actual finishLaunch threw", invocationFailure);
         getLogger().info("NATIVE_OVERFLOW_CASE_RECORDED " + name + " spawnAttempts=" + spawnCount);
+    }
+
+    private void verifyJournaledTransfer(ClassLoader loader, String name, Block rocket, Block destination,
+                                         Inventory inventory, me.mrCookieSlime.Slimefun.api.inventory.BlockMenu menu,
+                                         List<ItemStack> cargo, List<ItemStack> delivery, int cancelled, Item foreign) throws Exception {
+        Class<?> journalType = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryJournal");
+        Class<?> siteType = loader.loadClass(journalType.getName() + "$Site");
+        Class<?> receiptType = loader.loadClass(journalType.getName() + "$Receipt");
+        Class<?> transferType = loader.loadClass("io.github.addoncommunity.galactifun.util.RocketCargoTransfer");
+        var transfer = transferType.getDeclaredMethod("transferWithRecovery", Block.class, Block.class, Inventory.class, List.class, journalType);
+        transfer.setAccessible(true);
+        Path directory = getDataFolder().toPath().resolve(name);
+        Object journal = journalType.getConstructor(Path.class).newInstance(directory);
+        Object site = siteType.getConstructor(UUID.class, int.class, int.class, int.class)
+                .newInstance(rocket.getWorld().getUID(), rocket.getX(), rocket.getY(), rocket.getZ());
+        byte[] sourceBefore = ((Skull) rocket.getState()).getPersistentDataContainer().serializeToBytes();
+        var sourceDataBefore = Map.copyOf(Slimefun.getDatabaseManager().getBlockDataController().getBlockData(rocket.getLocation()).getAllData());
+        byte[] fuelBefore = menu.getItemInSlot(49).serializeAsBytes();
+        activeCase = name;
+        cancelAt = cancelled;
+        spawnCount = 0;
+        events.clear();
+        seenEntities.clear();
+        spawnEvents.clear();
+        try {
+            try {
+                transfer.invoke(null, rocket, destination, inventory, delivery.subList(0, 2), journal);
+                if (cancelled != 0) throw new AssertionError("Canceled journaled transfer committed");
+            } catch (java.lang.reflect.InvocationTargetException failure) {
+                if (cancelled == 0 || !failure.getCause().getClass().getName().endsWith("$TransferException")
+                        || !(boolean) failure.getCause().getClass().getMethod("rollbackComplete").invoke(failure.getCause())) throw failure;
+            }
+            Object reopened = journalType.getConstructor(Path.class).newInstance(directory);
+            Object receipt = journalType.getMethod("readPending", siteType).invoke(reopened, site);
+            var outcome = (java.util.Optional<?>) journalType.getMethod("readOutcome", receiptType).invoke(reopened, receipt);
+            String expectedOutcome = cancelled == 0 ? "COMMITTED_IN_MEMORY" : "ROLLED_BACK_IN_MEMORY";
+            if (!outcome.orElseThrow().toString().equals(expectedOutcome)) throw new AssertionError("Journal outcome differs");
+            List<?> evidence = (List<?>) journalType.getMethod("readOverflowEvidence", receiptType).invoke(reopened, receipt);
+            int expected = cancelled == 0 ? delivery.size() - inventory.getSize() : cancelled;
+            if (evidence.size() != expected || spawnEvents.size() != expected) throw new AssertionError("Journal overflow evidence count differs");
+            for (int i = 0; i < expected; i++) {
+                Object entry = evidence.get(i);
+                var event = spawnEvents.get(i);
+                if (!entry.getClass().getMethod("entity").invoke(entry).equals(event.getEntity().getUniqueId())
+                        || (boolean) entry.getClass().getMethod("admitted").invoke(entry) != (cancelled == 0 || i + 1 < cancelled))
+                    throw new AssertionError("Journal evidence did not bind actual native spawn");
+                if (cancelled != 0 && rocket.getWorld().getEntity(event.getEntity().getUniqueId()) != null)
+                    throw new AssertionError("Rollback retained overflow entity");
+            }
+            if (!foreign.isValid() || !Arrays.equals(fuelBefore, menu.getItemInSlot(49).serializeAsBytes()))
+                throw new AssertionError("Foreign entity or fuel changed");
+            for (int i = 0; i < cargo.size(); i++) {
+                ItemStack actual = menu.getItemInSlot(i);
+                if (cancelled == 0 ? actual != null && !actual.getType().isAir()
+                        : actual == null || !Arrays.equals(cargo.get(i).serializeAsBytes(), actual.serializeAsBytes()))
+                    throw new AssertionError("Journaled physical cargo differs");
+            }
+            if (cancelled == 0) {
+                if (!rocket.getType().isAir()) throw new AssertionError("Committed rocket remains");
+                for (int i = 0; i < inventory.getSize(); i++) {
+                    if (!Arrays.equals(delivery.get(i).serializeAsBytes(), inventory.getItem(i).serializeAsBytes()))
+                        throw new AssertionError("Committed chest bytes differ");
+                }
+            } else {
+                if (!(rocket.getState() instanceof Skull skull) || !Arrays.equals(sourceBefore, skull.getPersistentDataContainer().serializeToBytes())
+                        || !sourceDataBefore.equals(Slimefun.getDatabaseManager().getBlockDataController().getBlockData(rocket.getLocation()).getAllData())
+                        || !inventory.isEmpty()) throw new AssertionError("Journaled source or chest rollback differs");
+                int beforeRetry = spawnCount;
+                try {
+                    transfer.invoke(null, rocket, destination, inventory, delivery.subList(0, 2), reopened);
+                    throw new AssertionError("Existing pending journal allowed second transfer");
+                } catch (java.lang.reflect.InvocationTargetException failure) {
+                    if (!failure.getCause().getClass().getName().endsWith("$TransferException")
+                            || (boolean) failure.getCause().getClass().getMethod("rollbackComplete").invoke(failure.getCause())) throw failure;
+                }
+                if (spawnCount != beforeRetry || !inventory.isEmpty()) throw new AssertionError("Duplicate journal mutated destination");
+                for (int i = 0; i < cargo.size(); i++)
+                    if (!Arrays.equals(cargo.get(i).serializeAsBytes(), menu.getItemInSlot(i).serializeAsBytes()))
+                        throw new AssertionError("Duplicate journal mutated cargo");
+            }
+            journalType.getMethod("inspectPending").invoke(reopened);
+            write(name + ".json", Map.of("outcome", expectedOutcome, "overflow", expected, "pending", true, "verified", true));
+            getLogger().info("NATIVE_JOURNALED_TRANSFER_VERIFIED " + name);
+        } finally {
+            activeCase = null;
+        }
     }
 
     private Map<String, Object> verifyRecoveryCapture(ClassLoader loader, Block rocket, Block pad, Block destination,

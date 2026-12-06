@@ -3,6 +3,8 @@ package io.github.addoncommunity.galactifun.util;
 import io.github.addoncommunity.galactifun.base.items.LaunchPadCore;
 import io.github.addoncommunity.galactifun.Galactifun;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import io.github.addoncommunity.galactifun.core.managers.RocketRecoveryJournal;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -43,22 +45,53 @@ public final class RocketCargoTransfer {
 
     /** Returns ordinary capacity leftovers only after source removal and destination commit. */
     public static List<ItemStack> transfer(Block rocket, Inventory destination, List<ItemStack> retainedPayload) {
-        return transferPrepared(rocket, destination, retainedPayload, null, null);
+        return transferPrepared(rocket, destination, retainedPayload, null, null, null);
     }
 
     /** Preserves overflow gameplay while guarding native admission before source removal. */
     public static void transferWithDrops(Block rocket, Block landingBlock, Inventory destination,
                                          List<ItemStack> retainedPayload) {
         transferPrepared(rocket, destination, retainedPayload, landingBlock,
-                landingBlock.getLocation().add(0.5, 1, 0.5));
+                landingBlock.getLocation().add(0.5, 1, 0.5), null);
+    }
+
+    // Isolated until durable normal completion and startup reservation enforcement are implemented.
+    private static void transferWithRecovery(Block rocket, Block landingBlock, Inventory destination,
+                                             List<ItemStack> retainedPayload, RocketRecoveryJournal journal) {
+        if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("Recovery requires the Paper owner thread");
+        java.util.Objects.requireNonNull(journal);
+        transferPrepared(rocket, destination, retainedPayload, landingBlock,
+                landingBlock.getLocation().add(0.5, 1, 0.5), journal);
+    }
+
+    private static RocketRecoveryJournal.Site site(Block block) {
+        return new RocketRecoveryJournal.Site(block.getWorld().getUID(), block.getX(), block.getY(), block.getZ());
+    }
+
+    private record Recovery(RocketRecoveryJournal journal, RocketRecoveryJournal.Receipt receipt) {
+        void outcome(RocketRecoveryJournal.Outcome result) {
+            try { journal.recordOutcome(receipt, result); }
+            catch (IOException failure) { throw new UncheckedIOException(failure); }
+        }
+
+        void overflow(int index, Item item, boolean admitted) {
+            try {
+                byte[] bytes = itemBytes(item.getItemStack());
+                if (admitted) journal.recordOverflowAdmission(receipt, index, item.getWorld().getUID(), item.getUniqueId(), bytes);
+                else journal.recordOverflowIntent(receipt, index, item.getWorld().getUID(), item.getUniqueId(), bytes);
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        }
     }
 
     private static List<ItemStack> transferPrepared(Block rocket, Inventory destination, List<ItemStack> retainedPayload,
-                                                    Block landingBlock, Location dropLocation) {
+                                                    Block landingBlock, Location dropLocation, RocketRecoveryJournal journal) {
         SourceSnapshot source;
         LaunchPadCore.CargoSnapshot cargo;
         LandingPlan landing;
         DropPlan drops;
+        Recovery recovery = null;
         try {
             source = new SourceSnapshot(rocket);
             cargo = LaunchPadCore.snapshotVisibleCargo(rocket);
@@ -66,10 +99,17 @@ public final class RocketCargoTransfer {
             retainedPayload.forEach(item -> delivery.add(item.clone()));
             delivery.addAll(cargo.items());
             landing = new LandingPlan(destination, delivery, landingBlock);
-            drops = dropLocation == null ? null : new DropPlan(dropLocation, landing.leftovers);
-        } catch (RuntimeException preparationFailure) {
-            // All constructors/preparation precede the guarded first physical mutation.
-            throw new TransferException(preparationFailure, true);
+            if (journal != null) {
+                byte[] image = capturePreparedImage(rocket, landingBlock, destination, source, cargo, landing);
+                var receipt = new RocketRecoveryJournal.Receipt(site(rocket), site(landingBlock), UUID.randomUUID(), image);
+                journal.prepare(receipt);
+                recovery = new Recovery(journal, receipt);
+            }
+            drops = dropLocation == null ? null : new DropPlan(dropLocation, landing.leftovers, recovery);
+        } catch (IOException | RuntimeException preparationFailure) {
+            // A failed journal write may have created a partial reservation; do not authorize unlock.
+            RuntimeException cause = preparationFailure instanceof RuntimeException runtime ? runtime : new UncheckedIOException((IOException) preparationFailure);
+            throw new TransferException(cause, journal == null);
         }
         boolean removingSource = false;
         try {
@@ -97,7 +137,6 @@ public final class RocketCargoTransfer {
                 if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during source removal");
                 drops.verifyAdmitted();
             }
-            return landing.leftovers;
         } catch (RuntimeException failure) {
             boolean dropsRestored = drops == null || drops.rollback(failure);
             boolean restored = landing.rollback(failure) && dropsRestored;
@@ -124,10 +163,24 @@ public final class RocketCargoTransfer {
                     }
                 }
             }
+            if (recovery != null) {
+                try {
+                    recovery.outcome(restored ? RocketRecoveryJournal.Outcome.ROLLED_BACK_IN_MEMORY : RocketRecoveryJournal.Outcome.UNCERTAIN);
+                } catch (RuntimeException journalFailure) {
+                    failure.addSuppressed(journalFailure);
+                    restored = false;
+                }
+            }
             throw new TransferException(failure, restored);
         } finally {
             if (drops != null) drops.close();
         }
+        // A result-write failure after physical commit must never trigger physical rollback.
+        if (recovery != null) {
+            try { recovery.outcome(RocketRecoveryJournal.Outcome.COMMITTED_IN_MEMORY); }
+            catch (RuntimeException failure) { throw new TransferException(failure, false); }
+        }
+        return landing.leftovers;
     }
 
     /**
@@ -143,6 +196,12 @@ public final class RocketCargoTransfer {
         retainedPayload.forEach(item -> delivery.add(item.clone()));
         delivery.addAll(cargo.items());
         LandingPlan landing = new LandingPlan(destination, delivery, landingBlock);
+        return capturePreparedImage(rocket, landingBlock, destination, source, cargo, landing);
+    }
+
+    private static byte[] capturePreparedImage(Block rocket, Block landingBlock, Inventory destination,
+                                               SourceSnapshot source, LaunchPadCore.CargoSnapshot cargo,
+                                               LandingPlan landing) throws IOException {
         Block pad = rocket.getRelative(BlockFace.DOWN);
         ItemStack visual = new ItemStack(source.skull.getType());
         if (source.skull.getProfile() != null) {
@@ -370,8 +429,15 @@ public final class RocketCargoTransfer {
         private final List<Drop> planned;
         private final Map<UUID, Drop> captured = new LinkedHashMap<>();
 
+        private final Recovery recovery;
+
         private DropPlan(Location location, List<ItemStack> leftovers) {
+            this(location, leftovers, null);
+        }
+
+        private DropPlan(Location location, List<ItemStack> leftovers, Recovery recovery) {
             this.location = location.clone();
+            this.recovery = recovery;
             planned = leftovers.stream().map(Drop::new).toList();
             if (!planned.isEmpty()) Bukkit.getPluginManager().registerEvents(this, Galactifun.instance());
         }
@@ -386,7 +452,9 @@ public final class RocketCargoTransfer {
         }
 
         private void apply() {
-            for (Drop drop : planned) {
+            for (int index = 0; index < planned.size(); index++) {
+                Drop drop = planned.get(index);
+                final int receiptIndex = index;
                 drop.started = true;
                 Item returned = location.getWorld().dropItemNaturally(location.clone(), drop.expected.clone(), item -> {
                     if (drop.item != null) {
@@ -397,6 +465,7 @@ public final class RocketCargoTransfer {
                     drop.world = item.getWorld();
                     drop.id = item.getUniqueId();
                     captured.put(drop.id, drop);
+                    if (recovery != null) recovery.overflow(receiptIndex, item, false);
                 });
                 if (returned != drop.item || drop.item == null
                         || !location.getWorld().getUID().equals(drop.world.getUID())) {
@@ -405,6 +474,7 @@ public final class RocketCargoTransfer {
                 }
                 drop.verifyAdmitted();
                 drop.admitted = true;
+                if (recovery != null) recovery.overflow(receiptIndex, drop.item, true);
             }
         }
 
