@@ -136,6 +136,7 @@ public final class Galactifun extends AbstractAddon {
     @Override
     protected void disable() {
         TeleportAccess.shutdown();
+        io.github.addoncommunity.galactifun.base.items.StargateController.clearTravelRequests();
         StargateRegistry.shutdown();
         if (shouldDisable) {
             instance = null;

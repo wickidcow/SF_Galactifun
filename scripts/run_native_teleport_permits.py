@@ -23,10 +23,11 @@ CLIENT = SOURCE / "scripts/teleport-client/client.cjs"
 CASES = {
     1: ["historical_marker_denied", "submit_throw", "after_throw_denied", "overlap_rejected",
         "wrong_destination_denied", "native_cancelled", "after_cancel_denied", "authorized", "return_earth",
+        "stargate_blocked_exit", "stargate_cancelled", "stargate_overlap_suppressed", "stargate_authorized", "stargate_return",
         "quit_clears_pending", "reconnect_old_completion", "reconnect_return", "reconnect_direct_denied"],
     2: ["restart_historical_marker", "restart_direct_denied", "restart_authorized", "restart_return"],
 }
-NATIVE_EVENTS = {1: 10, 2: 3}
+NATIVE_EVENTS = {1: 13, 2: 3}
 
 
 def require(condition, message):
@@ -161,7 +162,7 @@ def main():
         "paper_sha256": PAPER_SHA, "core_sha256": CORE_SHA, "addon_sha256": args.addon_sha256,
         "wire_version": "26.1", "test_only_protocol_bridge": BRIDGE_SHA,
         "source_hashes": {str(p.relative_to(SOURCE)): digest(p) for p in inputs},
-        "scope": "Real connected offline loopback player; real world-manager teleport events; not full rocket or Stargate UI launch",
+        "scope": "Real connected offline loopback player; actual registered Stargate listener with explicitly dispatched gateway-entry event and native travel; not physical gate entry or rocket UI launch",
     }, indent=2) + "\n")
     java = Path(os.environ["JAVA_HOME"])
     cache = Path(os.environ.get("GRADLE_USER_HOME", str(Path.home() / ".gradle")))
