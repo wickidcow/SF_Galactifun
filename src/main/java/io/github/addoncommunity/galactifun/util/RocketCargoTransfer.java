@@ -25,6 +25,7 @@ import org.bukkit.block.Chest;
 import org.bukkit.block.Skull;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.BlockStateMeta;
 import org.bukkit.entity.Item;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -175,22 +176,40 @@ public final class RocketCargoTransfer {
         var data = SFStorage.data(pad.getLocation());
         var menu = SFStorage.menu(pad);
         if (data == null || menu == null) throw new IllegalStateException("Recovery capture requires attached pad");
-        return blockImage(pad, data.getSfId(), Map.copyOf(data.getAllData()),
-                new byte[0], itemBytes(menu.getItemInSlot(49)));
+        var extra = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(extra)) {
+            out.writeInt(0x47465031); // GFP1: indexed non-cargo menu slots, including physical fuel.
+            out.writeInt(18);
+            for (int slot = 36; slot < 54; slot++) {
+                out.writeInt(slot);
+                writeBytes(out, itemBytes(menu.getItemInSlot(slot)));
+            }
+        }
+        byte[] pdc = pad.getState() instanceof org.bukkit.block.TileState tile
+                ? tile.getPersistentDataContainer().serializeToBytes() : new byte[0];
+        return blockImage(pad, data.getSfId(), Map.copyOf(data.getAllData()), pdc, extra.toByteArray());
     }
 
     private static byte[] captureLandingImage(Block landing) throws IOException {
         if (!(landing.getState() instanceof Chest chest) || !chest.isPlaced()) {
             throw new IllegalStateException("Recovery capture requires attached chest");
         }
-        return blockImage(landing, "", Map.of(), chest.getPersistentDataContainer().serializeToBytes(), new byte[0]);
+        // Preserve a native detached block-state image rather than flattening typed locks
+        // into deprecated string keys or guessing at the server's NBT representation.
+        ItemStack snapshot = new ItemStack(chest.getType());
+        if (!(snapshot.getItemMeta() instanceof BlockStateMeta meta)) {
+            throw new IllegalStateException("Landing chest has no native block-state item representation");
+        }
+        meta.setBlockState(chest);
+        if (!snapshot.setItemMeta(meta)) throw new IllegalStateException("Landing snapshot metadata rejected");
+        return blockImage(landing, "", Map.of(), chest.getPersistentDataContainer().serializeToBytes(), itemBytes(snapshot));
     }
 
     private static byte[] blockImage(Block block, String id, Map<String, String> data,
                                      byte[] pdc, byte[] extra) throws IOException {
         var buffer = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(buffer)) {
-            out.writeInt(0x47464231); // GFB1: identity, native block data, sorted SF strings, PDC and extra.
+            out.writeInt(0x47464232); // GFB2: identity, block data, SF strings, PDC, complete scoped extra image.
             UUID world = block.getWorld().getUID();
             out.writeLong(world.getMostSignificantBits());
             out.writeLong(world.getLeastSignificantBits());

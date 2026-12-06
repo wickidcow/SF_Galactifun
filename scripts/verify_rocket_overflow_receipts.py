@@ -236,7 +236,7 @@ def verify_recovery_record(root, row):
 
     def block_image(data):
         block_stream, _, number, value, location = decoder(data)
-        require(number() == 0x47464231, "Wrong recovery block version")
+        require(number() == 0x47464232, "Wrong recovery block version")
         position = location()
         block = value().decode("utf-8")
         identity = value().decode("utf-8")
@@ -259,9 +259,26 @@ def verify_recovery_record(root, row):
             and s[5] == base64.b64decode(row["skullProfileBefore"]["bytes"], validate=True),
             "Recovery source image differs")
     require(p[1].split("[")[0] == "minecraft:" + row["padTypeBefore"].lower()
-            and p[5] == base64.b64decode(row["physicalFuelBefore"]["bytes"], validate=True),
-            "Recovery pad fuel differs")
-    require(d[1].split("[")[0] == "minecraft:chest", "Recovery landing block differs")
+            and p[4] == base64.b64decode(capture["padPdc"], validate=True),
+            "Recovery pad identity differs")
+    pad_stream, _, pad_int, pad_blob, _ = decoder(p[5])
+    require(pad_int() == 0x47465031 and pad_int() == 18
+            and len(capture["padNonCargo"]) == 18, "Recovery pad layout differs")
+    for slot, item in enumerate(capture["padNonCargo"], 36):
+        expected = b"" if item is None else base64.b64decode(item["bytes"], validate=True)
+        require(pad_int() == slot and pad_blob() == expected, "Recovery non-cargo slot differs")
+        if slot == 49:
+            require(item == row["physicalFuelBefore"], "Recovery pad fuel differs")
+    require(pad_stream.read(1) == b"", "Trailing pad metadata")
+    marker = native_stack(capture["padNonCargo"][0])
+    require(nbt(marker).get("id") == (8, "minecraft:paper"), "Missing non-cargo marker")
+    require(d[1].split("[")[0] == "minecraft:chest"
+            and d[4] == base64.b64decode(capture["landingPdc"], validate=True)
+            and d[5] == base64.b64decode(capture["landingStateItem"], validate=True),
+            "Recovery landing block/state differs")
+    require(nbt(d[4]).get("nativerocketoverflowprobe:landing") is not None,
+            "Missing landing PDC witness")
+    require(nbt(d[5]).get("id") == (8, "minecraft:chest"), "Missing native chest state item")
 
     def stacks(items):
         return [b"" if item is None else base64.b64decode(item["bytes"], validate=True) for item in items]

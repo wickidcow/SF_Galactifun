@@ -33,6 +33,8 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.BlockStateMeta;
+import net.kyori.adventure.text.Component;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
@@ -211,6 +213,19 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         destination.setType(Material.CHEST, false);
         var inventory = ((Chest) destination.getState()).getBlockInventory();
         inventory.clear();
+        if (!System.getProperty("galactifun.overflow.mode", "fixed").equals("baseline")) {
+            Chest named = (Chest) destination.getState();
+            named.customName(Component.text("Recovery " + name).color(net.kyori.adventure.text.format.NamedTextColor.AQUA));
+            ItemStack key = new ItemStack(Material.TRIPWIRE_HOOK);
+            key.editMeta(meta -> meta.getPersistentDataContainer().set(key("lock"), PersistentDataType.INTEGER, 721));
+            named.setLockItem(key);
+            named.getPersistentDataContainer().set(key("landing"), PersistentDataType.STRING, name);
+            if (!named.update()) throw new AssertionError("Native chest metadata seed failed");
+            // Non-cargo decorative slots are evidence too, not part of the delivered payload.
+            ItemStack marker = new ItemStack(Material.PAPER);
+            marker.editMeta(meta -> meta.getPersistentDataContainer().set(key("pad-marker"), PersistentDataType.LONG, 9007199254741111L));
+            menu.replaceExistingItem(36, marker);
+        }
         ItemStack foreignStack = new ItemStack(Material.GOLD_INGOT, 4);
         foreignStack.editMeta(meta -> meta.getPersistentDataContainer().set(key("foreign"), PersistentDataType.STRING, name));
         Item foreignEntity = world.dropItem(destination.getLocation().add(0.5, 2, 0.5), foreignStack.clone());
@@ -360,12 +375,42 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                 controller.getBlockData(rocket.getLocation()).getSfId(),
                 controller.getBlockData(rocket.getLocation()).getAllData(),
                 skull.getPersistentDataContainer().serializeToBytes(), visual.serializeAsBytes());
+        byte[] padExtra;
+        var nonCargo = new java.io.ByteArrayOutputStream();
+        var padItems = new ArrayList<Map<String, Object>>();
+        try (var out = new java.io.DataOutputStream(nonCargo)) {
+            out.writeInt(0x47465031);
+            out.writeInt(18);
+            for (int i = 36; i < 54; i++) {
+                ItemStack item = menu.getItemInSlot(i);
+                padItems.add(stack(item));
+                byte[] nativeBytes = item == null || item.getType().isAir() ? new byte[0] : item.serializeAsBytes();
+                out.writeInt(i);
+                out.writeInt(nativeBytes.length);
+                out.write(nativeBytes);
+            }
+        }
+        padExtra = nonCargo.toByteArray();
+        byte[] padPdc = pad.getState() instanceof org.bukkit.block.TileState tile
+                ? tile.getPersistentDataContainer().serializeToBytes() : new byte[0];
         verifyBlockImage((byte[]) image.getClass().getMethod("pad").invoke(image), pad,
                 controller.getBlockData(pad.getLocation()).getSfId(),
-                controller.getBlockData(pad.getLocation()).getAllData(),
-                new byte[0], menu.getItemInSlot(49).serializeAsBytes());
+                controller.getBlockData(pad.getLocation()).getAllData(), padPdc, padExtra);
+        Chest nativeChest = (Chest) destination.getState();
+        ItemStack chestImage = new ItemStack(nativeChest.getType());
+        BlockStateMeta chestMeta = (BlockStateMeta) chestImage.getItemMeta();
+        chestMeta.setBlockState(nativeChest);
+        if (!chestImage.setItemMeta(chestMeta)) throw new AssertionError("Native fixture chest image rejected");
+        byte[] chestBytes = chestImage.serializeAsBytes();
+        Chest detached = (Chest) ((BlockStateMeta) ItemStack.deserializeBytes(chestBytes).getItemMeta()).getBlockState();
+        if (!nativeChest.isLocked() || !detached.isLocked()
+                || !java.util.Objects.equals(nativeChest.customName(), detached.customName())
+                || !Arrays.equals(nativeChest.getPersistentDataContainer().serializeToBytes(),
+                        detached.getPersistentDataContainer().serializeToBytes())) {
+            throw new AssertionError("Native chest lock/name/PDC image differs");
+        }
         verifyBlockImage((byte[]) image.getClass().getMethod("landing").invoke(image), destination, "", Map.of(),
-                ((Chest) destination.getState()).getPersistentDataContainer().serializeToBytes(), new byte[0]);
+                nativeChest.getPersistentDataContainer().serializeToBytes(), chestBytes);
         List<?> cargo = (List<?>) image.getClass().getMethod("cargo").invoke(image);
         if (cargo.size() != 36) throw new AssertionError("Missing physical cargo slots");
         for (int i = 0; i < 36; i++) verifyRecoverySlot(cargo.get(i), i, menu.getItemInSlot(i));
@@ -428,12 +473,22 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             if (!(rejected.getCause() instanceof java.nio.file.FileAlreadyExistsException)) throw rejected;
         }
         if (!Arrays.equals(record, Files.readAllBytes(pending))) throw new AssertionError("Duplicate admission rewrote receipt");
-        return Map.of("bytes", bytes.length, "cargoSlots", cargo.size(), "landingSlots", before.size(),
-                "overflow", overflow.size(), "verified", true,
-                "sha256", java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)),
-                "journalFile", pending.getFileName().toString(), "journalSha256",
-                java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(record)),
-                "attempt", attemptId.toString(), "journalReopened", true);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("bytes", bytes.length);
+        result.put("cargoSlots", cargo.size());
+        result.put("landingSlots", before.size());
+        result.put("overflow", overflow.size());
+        result.put("verified", true);
+        result.put("sha256", java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
+        result.put("journalFile", pending.getFileName().toString());
+        result.put("journalSha256", java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(record)));
+        result.put("attempt", attemptId.toString());
+        result.put("journalReopened", true);
+        result.put("padNonCargo", padItems);
+        result.put("padPdc", Base64.getEncoder().encodeToString(padPdc));
+        result.put("landingPdc", Base64.getEncoder().encodeToString(nativeChest.getPersistentDataContainer().serializeToBytes()));
+        result.put("landingStateItem", Base64.getEncoder().encodeToString(chestBytes));
+        return result;
     }
 
     private static void verifyRecoverySlot(Object slot, int index, ItemStack expected) throws Exception {
@@ -448,7 +503,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                                          byte[] pdc, byte[] extra) throws Exception {
         try (var in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes))) {
             UUID world = block.getWorld().getUID();
-            if (in.readInt() != 0x47464231 || in.readLong() != world.getMostSignificantBits()
+            if (in.readInt() != 0x47464232 || in.readLong() != world.getMostSignificantBits()
                     || in.readLong() != world.getLeastSignificantBits() || in.readInt() != block.getX()
                     || in.readInt() != block.getY() || in.readInt() != block.getZ()
                     || !new String(readImageBytes(in), StandardCharsets.UTF_8).equals(block.getBlockData().getAsString())

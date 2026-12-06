@@ -96,6 +96,14 @@ def controls(proof, log, evidence):
         row["recoveryCapture"]["attempt"] = "00000000-0000-0000-0000-000000000000"
         target.write_text(json.dumps(row) + "\n")
         rejects("wrong durable recovery attempt", lambda: reader.review_fixed(temporary))
+        row = copy.deepcopy(originals["success"])
+        row["recoveryCapture"]["padNonCargo"][0] = None
+        target.write_text(json.dumps(row) + "\n")
+        rejects("missing non-cargo pad marker", lambda: reader.review_fixed(temporary))
+        row = copy.deepcopy(originals["success"])
+        row["recoveryCapture"]["landingStateItem"] = row["physicalFuelBefore"]["bytes"]
+        target.write_text(json.dumps(row) + "\n")
+        rejects("substituted native landing state", lambda: reader.review_fixed(temporary))
 
     log_mutations = {
         "wrong declared transaction cause": full_log.replace(
