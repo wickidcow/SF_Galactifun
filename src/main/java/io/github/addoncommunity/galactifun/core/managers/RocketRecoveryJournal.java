@@ -1,0 +1,209 @@
+package io.github.addoncommunity.galactifun.core.managers;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.UUID;
+
+/** Write-once recovery evidence. An outcome is not proof that independent world stores were saved. */
+public final class RocketRecoveryJournal {
+    private static final int MAGIC = 0x47465231;
+    private static final int MAX_IMAGE = 16 * 1024 * 1024;
+    private static final int MAX_RECORD = MAX_IMAGE + 256;
+    private static final int DIGEST_SIZE = 32;
+    private final Path directory;
+
+    public record Site(UUID world, int x, int y, int z) {
+        public Site {
+            Objects.requireNonNull(world);
+        }
+
+        private String fileKey() {
+            return world + "_" + x + "_" + y + "_" + z;
+        }
+    }
+
+    public enum Outcome { COMMITTED_IN_MEMORY, ROLLED_BACK_IN_MEMORY, UNCERTAIN }
+
+    public record Receipt(Site source, Site destination, UUID attempt, byte[] image) {
+        public Receipt {
+            Objects.requireNonNull(source);
+            Objects.requireNonNull(destination);
+            Objects.requireNonNull(attempt);
+            Objects.requireNonNull(image);
+            if (image.length == 0 || image.length > MAX_IMAGE) throw new IllegalArgumentException("Invalid recovery image size");
+            image = image.clone();
+        }
+
+        @Override
+        public byte[] image() {
+            return image.clone();
+        }
+    }
+
+    public RocketRecoveryJournal(Path directory) throws IOException {
+        this.directory = directory.toAbsolutePath().normalize();
+        Files.createDirectories(this.directory);
+        if (!Files.isDirectory(this.directory, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Invalid journal directory");
+        // A platform that cannot force directory metadata must not admit a durable write.
+        forceDirectory(this.directory);
+        forceDirectory(this.directory.getParent());
+    }
+
+    private Path pending(Site source) {
+        return directory.resolve(source.fileKey() + ".pending");
+    }
+
+    /** Even a truncated file or symlink is pending, never an absent reservation. */
+    public boolean hasPending(Site source) throws IOException {
+        try {
+            Files.readAttributes(pending(source), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return true;
+        } catch (NoSuchFileException missing) {
+            return false;
+        }
+    }
+
+    /** Must succeed before any physical debit. Existing or partially written evidence is never replaced. */
+    public void prepare(Receipt receipt) throws IOException {
+        writeOnce(pending(receipt.source()), encode(receipt));
+    }
+
+    public Receipt readPending(Site source) throws IOException {
+        byte[] bytes = readBounded(pending(source));
+        byte[] body = verify(bytes);
+        try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
+            if (in.readInt() != MAGIC) throw new IOException("Unknown recovery record");
+            Site storedSource = readSite(in);
+            Site destination = readSite(in);
+            UUID attempt = readUuid(in);
+            int length = in.readInt();
+            if (!source.equals(storedSource) || length <= 0 || length > MAX_IMAGE || length != in.available()) {
+                throw new IOException("Invalid recovery record identity or image length");
+            }
+            return new Receipt(storedSource, destination, attempt, in.readNBytes(length));
+        }
+    }
+
+    /** Records a single observed result without clearing the pending receipt or permitting replay. */
+    public void recordOutcome(Receipt expected, Outcome outcome) throws IOException {
+        Objects.requireNonNull(outcome);
+        byte[] prepared = encode(expected);
+        if (!Arrays.equals(prepared, readBounded(pending(expected.source())))) {
+            throw new IOException("Recovery receipt changed or belongs to another attempt");
+        }
+        byte[] body;
+        try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
+            out.writeInt(MAGIC);
+            writeUuid(out, expected.attempt());
+            out.writeUTF(outcome.name());
+            out.write(digest(prepared));
+            out.flush();
+            body = buffer.toByteArray();
+        }
+        writeOnce(directory.resolve(expected.source().fileKey() + "_" + expected.attempt() + ".outcome"), checked(body));
+    }
+
+    private void writeOnce(Path path, byte[] bytes) throws IOException {
+        try (var channel = FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS)) {
+            var buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) channel.write(buffer);
+            channel.force(true);
+        }
+        forceDirectory(directory);
+    }
+
+    private static void forceDirectory(Path path) throws IOException {
+        if (path == null) throw new IOException("Missing journal parent");
+        try (var channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            channel.force(true);
+        }
+    }
+
+    private static byte[] readBounded(Path path) throws IOException {
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Missing or invalid journal file");
+        try (var channel = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            long length = channel.size();
+            if (length <= DIGEST_SIZE || length > MAX_RECORD) throw new IOException("Invalid journal file size");
+            var buffer = ByteBuffer.allocate((int) length);
+            while (buffer.hasRemaining()) {
+                if (channel.read(buffer) < 0) throw new IOException("Truncated journal file");
+            }
+            if (channel.size() != length) throw new IOException("Journal changed during read");
+            return buffer.array();
+        }
+    }
+
+    private static byte[] encode(Receipt receipt) throws IOException {
+        try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
+            out.writeInt(MAGIC);
+            writeSite(out, receipt.source());
+            writeSite(out, receipt.destination());
+            writeUuid(out, receipt.attempt());
+            out.writeInt(receipt.image.length);
+            out.write(receipt.image);
+            out.flush();
+            return checked(buffer.toByteArray());
+        }
+    }
+
+    private static byte[] checked(byte[] body) throws IOException {
+        try (var buffer = new ByteArrayOutputStream()) {
+            buffer.write(body);
+            buffer.write(digest(body));
+            return buffer.toByteArray();
+        }
+    }
+
+    private static byte[] verify(byte[] bytes) throws IOException {
+        int end = bytes.length - DIGEST_SIZE;
+        byte[] body = Arrays.copyOf(bytes, end);
+        if (!MessageDigest.isEqual(digest(body), Arrays.copyOfRange(bytes, end, bytes.length))) {
+            throw new IOException("Recovery record checksum mismatch");
+        }
+        return body;
+    }
+
+    private static byte[] digest(byte[] bytes) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(bytes);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private static void writeSite(DataOutputStream out, Site site) throws IOException {
+        writeUuid(out, site.world());
+        out.writeInt(site.x());
+        out.writeInt(site.y());
+        out.writeInt(site.z());
+    }
+
+    private static Site readSite(DataInputStream in) throws IOException {
+        return new Site(readUuid(in), in.readInt(), in.readInt(), in.readInt());
+    }
+
+    private static void writeUuid(DataOutputStream out, UUID uuid) throws IOException {
+        out.writeLong(uuid.getMostSignificantBits());
+        out.writeLong(uuid.getLeastSignificantBits());
+    }
+
+    private static UUID readUuid(DataInputStream in) throws IOException {
+        return new UUID(in.readLong(), in.readLong());
+    }
+}
