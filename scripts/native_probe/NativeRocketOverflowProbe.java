@@ -288,7 +288,13 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             // Non-cargo decorative slots are evidence too, not part of the delivered payload.
             ItemStack marker = new ItemStack(Material.PAPER);
             marker.editMeta(meta -> meta.getPersistentDataContainer().set(key("pad-marker"), PersistentDataType.LONG, 9007199254741111L));
-            menu.replaceExistingItem(36, marker);
+            if (name.startsWith("journal_")) {
+                // Slot 36 is a generated background, not durable storage. Persist the
+                // unrelated sentinel in the real pad metadata for restart qualification.
+                controller.getBlockData(pad.getLocation()).setData("native-recovery-probe", name + ":9007199254741111");
+            } else {
+                menu.replaceExistingItem(36, marker);
+            }
         }
         ItemStack foreignStack = new ItemStack(Material.GOLD_INGOT, 4);
         foreignStack.editMeta(meta -> meta.getPersistentDataContainer().set(key("foreign"), PersistentDataType.STRING, name));
@@ -639,7 +645,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                         write(name + "-saved-after.json", actual);
                         var before = com.google.gson.JsonParser.parseString(Files.readString(getDataFolder().toPath().resolve(name + "-saved-before.json")));
                         var after = com.google.gson.JsonParser.parseString(Files.readString(getDataFolder().toPath().resolve(name + "-saved-after.json")));
-                        if (!before.equals(after)) throw new AssertionError("Saved physical state or journal differs: " + name);
+                        verifySavedState(before.getAsJsonObject(), after.getAsJsonObject(), name);
                         getLogger().info("NATIVE_RECOVERY_SAVED_WORLD_VERIFIED " + name);
                         Bukkit.getScheduler().runTaskLater(this,
                                 () -> verifyRecoveryRestartCase(addon, world, position + 1), 5L);
@@ -647,6 +653,45 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                         getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
                     }
                 }));
+    }
+
+    // Across JVMs NBT compounds may serialize in a different key order. Retain the
+    // original raw bytes in both receipts; require native full and unit item equality.
+    // The independent Python reader additionally compares every typed NBT field.
+    private static void verifySavedStack(com.google.gson.JsonElement before, com.google.gson.JsonElement after, String label) {
+        if (before.isJsonNull() || after.isJsonNull()) {
+            if (!before.equals(after)) throw new AssertionError("Saved slot presence differs: " + label);
+            return;
+        }
+        var a = before.getAsJsonObject();
+        var b = after.getAsJsonObject();
+        if (!a.keySet().equals(b.keySet()) || !a.get("type").equals(b.get("type"))
+                || !a.get("amount").equals(b.get("amount")))
+            throw new AssertionError("Saved stack shape differs: " + label);
+        for (String field : List.of("bytes", "unitBytes")) {
+            ItemStack first = ItemStack.deserializeBytes(Base64.getDecoder().decode(a.get(field).getAsString()));
+            ItemStack second = ItemStack.deserializeBytes(Base64.getDecoder().decode(b.get(field).getAsString()));
+            if (!first.equals(second)) throw new AssertionError("Saved native stack differs: " + label + "/" + field);
+        }
+    }
+
+    private static void verifySavedState(com.google.gson.JsonObject before, com.google.gson.JsonObject after, String name) {
+        for (String field : List.of("cargo", "landingSlots")) {
+            var a = before.remove(field).getAsJsonArray();
+            var b = after.remove(field).getAsJsonArray();
+            int size = field.equals("cargo") ? 36 : 27;
+            if (a.size() != size || b.size() != size) throw new AssertionError("Saved slot layout differs: " + name);
+            for (int slot = 0; slot < size; slot++) verifySavedStack(a.get(slot), b.get(slot), name + "/" + field + "/" + slot);
+        }
+        for (String field : List.of("fuel", "padMarker", "sourceProfile")) {
+            var a = before.remove(field);
+            var b = after.remove(field);
+            if (a == null || b == null) {
+                if (!field.equals("sourceProfile") || a != b)
+                    throw new AssertionError("Saved stack field missing: " + field);
+            } else verifySavedStack(a, b, name + "/" + field);
+        }
+        if (!before.equals(after)) throw new AssertionError("Saved block, metadata or journal differs: " + name);
     }
 
     private Map<String, Object> recoverySnapshot(String name, Block rocket, Block destination,
@@ -668,6 +713,13 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             row.put("sourceProfile", profile(skull));
         }
         row.put("padBlock", pad.getBlockData().getAsString());
+        var padData = controller.getBlockData(pad.getLocation());
+        if (padData == null || !("LAUNCH_PAD_CORE".equals(padData.getSfId()))
+                || !(name + ":9007199254741111").equals(padData.getAllData().get("native-recovery-probe")))
+            throw new AssertionError("Durable pad metadata sentinel missing: " + name);
+        row.put("padData", Map.copyOf(padData.getAllData()));
+        if (menu.getItemInSlot(36) == null || menu.getItemInSlot(36).getType() != Material.GRAY_STAINED_GLASS_PANE)
+            throw new AssertionError("Generated background missing: " + name);
         List<Map<String, Object>> cargo = new ArrayList<>();
         for (int slot = 0; slot < 36; slot++) cargo.add(stack(menu.getItemInSlot(slot)));
         row.put("cargo", cargo);

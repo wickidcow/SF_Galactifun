@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Retained native baseline/fixed runner with exact source, input and log checks."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -25,6 +26,45 @@ def sha(path):
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def verify_saved_state(before, after, name):
+    """Compare native item contents, not GZIP bytes or unordered NBT compound order.
+    Original receipt and journal bytes remain independently hash-pinned.
+    """
+    import verify_rocket_overflow_receipts as reader
+
+    def stack(a, b, label):
+        if a is None or b is None:
+            require(a is b, 'Saved slot presence differs: ' + label)
+            return
+        require(set(a) == set(b) == {'type', 'amount', 'bytes', 'unitBytes'},
+                'Saved stack shape differs: ' + label)
+        reader.native_stack(a)
+        reader.native_stack(b)
+        require(a['type'] == b['type'] and a['amount'] == b['amount'],
+                'Saved stack quantity/type differs: ' + label)
+        for field in ('bytes', 'unitBytes'):
+            require(reader.nbt(base64.b64decode(a[field], validate=True)) ==
+                    reader.nbt(base64.b64decode(b[field], validate=True)),
+                    'Saved typed NBT differs: ' + label + '/' + field)
+
+    a, b = dict(before), dict(after)
+    for field, count in (('cargo', 36), ('landingSlots', 27)):
+        left, right = a.pop(field), b.pop(field)
+        require(len(left) == len(right) == count, 'Saved slot layout differs: ' + name)
+        for slot, (x, y) in enumerate(zip(left, right)):
+            stack(x, y, name + '/' + field + '/' + str(slot))
+    for field in ('fuel', 'padMarker', 'sourceProfile'):
+        if field == 'sourceProfile' and field not in a and field not in b:
+            continue
+        require(field in a and field in b, 'Missing saved field: ' + field)
+        if field == 'padMarker':
+            require(a[field] is not None and a[field]['type'] == 'GRAY_STAINED_GLASS_PANE',
+                    'Generated background differs: ' + name)
+        stack(a.pop(field), b.pop(field), name + '/' + field)
+    require(a == b and a.get('padData', {}).get('native-recovery-probe') == name + ':9007199254741111',
+            'Saved block, durable pad metadata or journal differs: ' + name)
 
 
 def download_paper(destination, evidence):
@@ -333,7 +373,8 @@ def main():
         for name in names:
             before = json.loads((probe / (name + '-saved-before.json')).read_text())
             after = json.loads((probe / (name + '-saved-after.json')).read_text())
-            require(before == after and before['world'] == observed['world']
+            verify_saved_state(before, after, name)
+            require(before['world'] == observed['world']
                     and len(before['cargo']) == 36 and len(before['landingSlots']) == 27
                     and before['fuel'] is not None and before['padMarker'] is not None
                     and before['journal'], 'Saved physical or journal state differs: ' + name)
@@ -346,7 +387,7 @@ def main():
         restart = {'cases': list(names), 'process_exit': process.returncode,
                    'log_sha256': sha(restart_log), 'log_review': restart_logs,
                    'original_receipts': original, 'observed_receipts': actual,
-                   'scope': 'normal stopped-world restart; no abrupt crash, entity persistence or automatic recovery claim'}
+                   'scope': 'normal stopped-world restart; full typed NBT equality, raw receipts retained; no abrupt crash, entity persistence or automatic recovery claim'}
         (evidence / 'saved-world-restart-review.json').write_text(json.dumps(restart, indent=2) + '\n')
     ACTIVE_PHASE = 'independent-native-oracle'
     result = (reader.review if args.mode == 'baseline' else reader.review_fixed)(plugins / 'NativeRocketOverflowProbe')
