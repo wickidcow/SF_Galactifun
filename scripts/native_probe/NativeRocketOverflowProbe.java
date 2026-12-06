@@ -174,17 +174,54 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         try {
             if (!Bukkit.isPrimaryThread()) throw new AssertionError("Native owner thread required");
             if (index == cases.size()) {
-                getLogger().info("NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=" + productionCount + " actualFinishLaunch=true");
+                // All observations are durable on disk. Release only the probe's own
+                // tickets; give the normal chunk/tick queue time to drain before the
+                // harness observes completion and sends stop. Do not change watchdogs.
+                world.removePluginChunkTickets(this);
+                Bukkit.getScheduler().runTaskLater(this, () ->
+                        getLogger().info("NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=" + productionCount + " actualFinishLaunch=true"), 40L);
                 return;
             }
-            String name = cases.get(index);
-            runCase(addon, world, name,
-                    name.equals("cancel_later") || name.equals("journal_cancel") ? 2
-                            : name.equals("cancel_first") || name.equals("late_uncancel") ? 1 : 0, index);
-            Bukkit.getScheduler().runTask(this, () -> runNextCase(addon, world, cases, productionCount, index + 1));
+            int sourceX = (2048 + 64 * index) >> 4;
+            int chunkZ = 256 >> 4;
+            // Generate/load remote test chunks asynchronously, then acquire tickets
+            // and execute every physical assertion on the server owner thread.
+            loadFixtureChunk(world, sourceX, chunkZ, () ->
+                    loadFixtureChunk(world, sourceX + 1, chunkZ, () -> {
+                        try {
+                            String name = cases.get(index);
+                            runCase(addon, world, name,
+                                    name.equals("cancel_later") || name.equals("journal_cancel") ? 2
+                                            : name.equals("cancel_first") || name.equals("late_uncancel") ? 1 : 0, index);
+                            Bukkit.getScheduler().runTaskLater(this,
+                                    () -> runNextCase(addon, world, cases, productionCount, index + 1), 5L);
+                        } catch (Throwable failure) {
+                            getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
+                        }
+                    }));
         } catch (Throwable failure) {
             getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
         }
+    }
+
+    private void loadFixtureChunk(World world, int x, int z, Runnable continuation) {
+        if (!Bukkit.isPrimaryThread()) throw new AssertionError("Native owner thread required");
+        world.getChunkAtAsync(x, z, true).whenComplete((chunk, failure) -> {
+            Runnable owner = () -> {
+                try {
+                    if (!Bukkit.isPrimaryThread()) throw new AssertionError("Native owner thread required");
+                    if (failure != null) throw new IllegalStateException("Fixture chunk load failed", failure);
+                    if (chunk == null || !world.isChunkLoaded(x, z))
+                        throw new AssertionError("Fixture chunk absent after asynchronous load");
+                    chunk.addPluginChunkTicket(this);
+                    continuation.run();
+                } catch (Throwable problem) {
+                    getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", problem);
+                }
+            };
+            if (Bukkit.isPrimaryThread()) owner.run();
+            else Bukkit.getScheduler().runTask(this, owner);
+        });
     }
 
     private void runCase(Plugin addon, World world, String name, int cancelled, int index) throws Exception {
@@ -193,7 +230,9 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         SlimefunItem rocketItem = SlimefunItem.getById("ROCKET_TIER_THREE");
         if (padItem == null || rocketItem == null) throw new AssertionError("Registered fixture items absent");
         Location origin = new Location(world, 2048 + 64 * index, 80, 256);
-        origin.getChunk().addPluginChunkTicket(this);
+        if (!world.isChunkLoaded(origin.getBlockX() >> 4, origin.getBlockZ() >> 4)
+                || !world.isChunkLoaded((origin.getBlockX() + 16) >> 4, origin.getBlockZ() >> 4))
+            throw new AssertionError("Fixture source or destination chunk lost before owner-thread case");
         controller.getChunkData(origin.getChunk());
         Block pad = origin.getBlock();
         pad.setType(padItem.getItem().getType(), false);
@@ -230,7 +269,6 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         skull.getPersistentDataContainer().set(key("source"), PersistentDataType.STRING, "source " + name);
         if (!skull.update()) throw new AssertionError("Native skull PDC seed failed");
         Block destination = pad.getRelative(BlockFace.EAST, 16);
-        destination.getChunk().addPluginChunkTicket(this);
         destination.setType(Material.CHEST, false);
         var inventory = ((Chest) destination.getState()).getBlockInventory();
         inventory.clear();
