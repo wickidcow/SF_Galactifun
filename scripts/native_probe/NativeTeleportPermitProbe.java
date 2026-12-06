@@ -3,6 +3,7 @@ package test.galactifun;
 import com.destroystokyo.paper.event.player.PlayerTeleportEndGatewayEvent;
 import io.github.addoncommunity.galactifun.Galactifun;
 import io.github.addoncommunity.galactifun.api.worlds.SimpleAlienWorld;
+import io.github.addoncommunity.galactifun.api.worlds.populators.relics.FallenSatellitePopulator;
 import io.github.addoncommunity.galactifun.base.BaseUniverse;
 import io.github.addoncommunity.galactifun.base.BaseItems;
 import io.github.addoncommunity.galactifun.base.items.StargateController;
@@ -12,12 +13,14 @@ import io.github.thebusybiscuit.slimefun4.implementation.Slimefun;
 import io.github.addoncommunity.galactifun.util.TeleportAccess;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -26,6 +29,8 @@ import org.bukkit.block.Block;
 import org.bukkit.block.EndGateway;
 import org.bukkit.NamespacedKey;
 import org.bukkit.entity.Player;
+import org.bukkit.generator.LimitedRegion;
+import org.bukkit.generator.WorldInfo;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -52,6 +57,8 @@ public final class NativeTeleportPermitProbe extends JavaPlugin implements Liste
     private boolean cancelNext;
     private boolean finished;
     private boolean failed;
+    private boolean relicFixtureComplete;
+    private static final int RELIC_CX = 64, RELIC_CZ = -64;
 
     private record Receipt(Location to, boolean cancelled) {}
 
@@ -185,7 +192,64 @@ public final class NativeTeleportPermitProbe extends JavaPlugin implements Liste
                 "Unrelated player marker changed");
     }
 
+    /** Real Paper population with the production handoff, then persistence of exact IDs on boot two. */
+    private void verifyGeneratedRelics(Player player) {
+        World world = moon().getWorld();
+        FallenSatellitePopulator forced = new FallenSatellitePopulator(100) {
+            @Override
+            public void populate(WorldInfo info, Random random, int cx, int cz, LimitedRegion region) {
+                if (cx != RELIC_CX || cz != RELIC_CZ) return;
+                Location source = new Location(region.getWorld(), (cx << 4) + 3, 120, (cz << 4) + 3);
+                setSlimefunBlock(region, source, BaseItems.FALLEN_SATELLITE_RELIC);
+                setSlimefunBlock(region, source.clone().add(1, 0, 0), BaseItems.BROKEN_SOLAR_PANEL_RELIC);
+                Location changed = source.clone().add(2, 0, 0);
+                setSlimefunBlock(region, changed, BaseItems.BROKEN_SOLAR_PANEL_RELIC);
+                region.setType(changed, Material.DIRT);
+            }
+        };
+        if (boot == 1) {
+            require(!world.isChunkGenerated(RELIC_CX, RELIC_CZ), "Relic fixture chunk must be new");
+            world.getPopulators().add(forced);
+        } else {
+            require(world.isChunkGenerated(RELIC_CX, RELIC_CZ), "Relic fixture chunk did not persist");
+        }
+        world.getChunkAtAsync(RELIC_CX, RELIC_CZ).whenComplete((chunk, failure) ->
+                Bukkit.getScheduler().runTask(this, () -> checked(() -> {
+                    world.getPopulators().remove(forced);
+                    require(failure == null && chunk != null, "Native relic chunk generation failed");
+                    chunk.addPluginChunkTicket(this);
+                    awaitGeneratedRelics(player, chunk, 0);
+                })));
+    }
+
+    private void awaitGeneratedRelics(Player player, Chunk chunk, int ticks) {
+        Location origin = new Location(chunk.getWorld(), (RELIC_CX << 4) + 3, 120, (RELIC_CZ << 4) + 3);
+        Block satellite = origin.getBlock();
+        Block panel = satellite.getRelative(1, 0, 0);
+        Block changed = satellite.getRelative(2, 0, 0);
+        require(satellite.getType() == Material.CHISELED_QUARTZ_BLOCK
+                && panel.getType() == Material.DAYLIGHT_DETECTOR && changed.getType() == Material.DIRT,
+                "Generated relic fixture physical blocks differ");
+        if (!SFStorage.isItem(satellite, BaseItems.FALLEN_SATELLITE_RELIC.getItemId())
+                || !SFStorage.isItem(panel, BaseItems.BROKEN_SOLAR_PANEL_RELIC.getItemId())) {
+            require(ticks < 120, "Generated relic identities were not registered");
+            Bukkit.getScheduler().runTaskLater(this, () -> checked(() ->
+                    awaitGeneratedRelics(player, chunk, ticks + 1)), 1L);
+            return;
+        }
+        require(SFStorage.getData(changed.getLocation(), "id") == null,
+                "Relic handoff registered a replaced physical block");
+        chunk.removePluginChunkTicket(this);
+        relicFixtureComplete = true;
+        getLogger().info("NATIVE_RELIC_HANDOFF boot=" + boot + " registered=2 changedBlockUntouched=true");
+        start(player);
+    }
+
     private void start(Player player) {
+        if (!relicFixtureComplete) {
+            verifyGeneratedRelics(player);
+            return;
+        }
         require(!finished && player.isOnline() && !player.isOp()
                 && !player.hasPermission("galactifun.admin"), "Connected non-admin player required");
         require(player.getWorld() == earth().getWorld() && moon().getWorld() != earth().getWorld(),

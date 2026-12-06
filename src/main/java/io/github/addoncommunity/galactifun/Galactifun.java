@@ -11,6 +11,7 @@ import org.bukkit.generator.ChunkGenerator;
 
 import io.github.addoncommunity.galactifun.api.worlds.AlienWorld;
 import io.github.addoncommunity.galactifun.api.worlds.PlanetaryWorld;
+import io.github.addoncommunity.galactifun.api.worlds.populators.relics.RelicRegistration;
 import io.github.addoncommunity.galactifun.base.BaseAlien;
 import io.github.addoncommunity.galactifun.base.BaseItems;
 import io.github.addoncommunity.galactifun.base.BaseMats;
@@ -109,6 +110,7 @@ public final class Galactifun extends AbstractAddon {
         CoreItemGroup.setup(this);
         BaseMats.setup();
         BaseItems.setup(this);
+        new RelicRegistration(this).start();
 
         // Verify the fully initialized world registry, then log the normal startup banner.
         Scheduler.run(() -> {
