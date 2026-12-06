@@ -70,6 +70,72 @@ class RocketRecoveryJournalTest {
         assertThrows(IOException.class, () -> journal.readPending(source));
     }
 
+    private static byte[] nativeHeader(Site site) {
+        return java.nio.ByteBuffer.allocate(32).putInt(0x47464232)
+                .putLong(site.world().getMostSignificantBits()).putLong(site.world().getLeastSignificantBits())
+                .putInt(site.x()).putInt(site.y()).putInt(site.z()).array();
+    }
+
+    private static byte[] nativePlan(byte[] rocket, byte[] pad, byte[] landing) throws IOException {
+        var slots = java.util.stream.IntStream.range(0, 9)
+                .mapToObj(i -> new RocketRecoveryImage.Slot(i, new byte[0])).toList();
+        return RocketRecoveryImage.encode(new RocketRecoveryImage.Image(
+                rocket, pad, landing, java.util.List.of(), slots, slots, java.util.List.of()));
+    }
+
+    @Test
+    void nativeBlockHeadersMustMatchEveryReservedSiteBeforeAdmission() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var pad = new Site(source.world(), source.x(), source.y() - 1, source.z());
+        var unrelated = new Site(destination.world(), destination.x() + 1, destination.y(), destination.z());
+        byte[] rocket = nativeHeader(source);
+        byte[] launchPad = nativeHeader(pad);
+        byte[] landing = nativeHeader(destination);
+        for (byte[] image : java.util.List.of(
+                nativePlan(nativeHeader(unrelated), launchPad, landing),
+                nativePlan(rocket, nativeHeader(source), landing),
+                nativePlan(rocket, launchPad, nativeHeader(unrelated)),
+                nativePlan(rocket, launchPad, new byte[] {1}),
+                nativePlan(rocket, launchPad, java.util.Arrays.copyOf(landing, 12)))) {
+            assertThrows(IOException.class, () -> journal.prepare(new Receipt(source, destination, UUID.randomUUID(), image)));
+            assertFalse(journal.hasPending(source));
+            assertTrue(journal.inspectPending().isEmpty());
+        }
+        byte[] exact = nativePlan(rocket, launchPad, landing);
+        assertThrows(IOException.class, () -> journal.prepare(new Receipt(source, unrelated, UUID.randomUUID(), exact)));
+        var receipt = new Receipt(source, destination, UUID.randomUUID(), exact);
+        journal.prepare(receipt);
+        assertArrayEquals(exact, new RocketRecoveryJournal(directory).readPending(source).image());
+        assertTrue(journal.isReserved(pad));
+        assertTrue(journal.isReserved(destination));
+    }
+
+    @Test
+    void rechecksummedOuterDestinationSubstitutionFailsClosedAfterReopen() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var pad = new Site(source.world(), source.x(), source.y() - 1, source.z());
+        var receipt = new Receipt(source, destination, UUID.randomUUID(),
+                nativePlan(nativeHeader(source), nativeHeader(pad), nativeHeader(destination)));
+        journal.prepare(receipt);
+        Path file = pending(source);
+        byte[] original = Files.readAllBytes(file);
+        byte[] changed = original.clone();
+        // GFR1: magic, source (28 bytes), destination world UUID then signed X.
+        java.nio.ByteBuffer.wrap(changed).putInt(4 + 28 + 16, destination.x() + 1);
+        byte[] body = java.util.Arrays.copyOf(changed, changed.length - 32);
+        byte[] checksum = java.security.MessageDigest.getInstance("SHA-256").digest(body);
+        System.arraycopy(checksum, 0, changed, body.length, checksum.length);
+        Files.write(file, changed);
+        var reopened = new RocketRecoveryJournal(directory);
+        assertTrue(reopened.hasPending(source));
+        assertThrows(IOException.class, () -> reopened.readPending(source));
+        assertThrows(IOException.class, reopened::inspectPending);
+        assertThrows(IOException.class, () -> reopened.isReserved(destination));
+        assertArrayEquals(changed, Files.readAllBytes(file));
+        Files.write(file, original);
+        assertArrayEquals(receipt.image(), reopened.readPending(source).image());
+    }
+
     @Test
     void competingAttemptsCannotOverwriteEachOther() throws Exception {
         var first = new RocketRecoveryJournal(directory);

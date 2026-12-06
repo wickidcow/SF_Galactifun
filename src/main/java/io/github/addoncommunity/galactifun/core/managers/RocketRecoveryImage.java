@@ -9,10 +9,15 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.nio.ByteBuffer;
+import java.util.UUID;
+
+import io.github.addoncommunity.galactifun.core.managers.RocketRecoveryJournal.Site;
 
 /** Versioned opaque native images. This codec never replays or deserializes Bukkit items. */
 public final class RocketRecoveryImage {
     private static final int MAGIC = 0x47464931;
+    private static final int NATIVE_BLOCK_MAGIC = 0x47464232;
     private static final int MAX_BYTES = 16 * 1024 * 1024;
     private static final int MAX_CARGO = 54;
     private static final int MAX_OVERFLOW = 1024;
@@ -87,6 +92,53 @@ public final class RocketRecoveryImage {
     static int plannedOverflowCount(byte[] bytes) throws IOException {
         if (bytes.length < Integer.BYTES || java.nio.ByteBuffer.wrap(bytes).getInt() != MAGIC) return 0;
         return decode(bytes).overflow.size();
+    }
+
+    /**
+     * Bind the three captured GFB2 block headers to the outer receipt. This is a
+     * structural check, not proof that a matching block still exists in a world.
+     * Opaque foundation fixtures remain readable; mixed native/opaque headers are invalid.
+     * Read only the bounded header slices, without copying or decoding the item payload.
+     */
+    static void validateNativeSiteBinding(byte[] bytes, Site source, Site destination) throws IOException {
+        ByteBuffer envelope = ByteBuffer.wrap(bytes);
+        if (!hasMagic(envelope, MAGIC)) return;
+        envelope.getInt();
+        ByteBuffer rocket = blockField(envelope);
+        ByteBuffer pad = blockField(envelope);
+        ByteBuffer landing = blockField(envelope);
+        if (!hasMagic(rocket, NATIVE_BLOCK_MAGIC) && !hasMagic(pad, NATIVE_BLOCK_MAGIC)
+                && !hasMagic(landing, NATIVE_BLOCK_MAGIC)) return;
+        if (source.y() == Integer.MIN_VALUE) throw new IOException("Invalid native launch pad coordinate");
+        verifySite(rocket, source);
+        verifySite(pad, new Site(source.world(), source.x(), source.y() - 1, source.z()));
+        verifySite(landing, destination);
+    }
+
+    private static boolean hasMagic(ByteBuffer bytes, int magic) {
+        return bytes.remaining() >= Integer.BYTES && bytes.getInt(bytes.position()) == magic;
+    }
+
+    private static ByteBuffer blockField(ByteBuffer envelope) throws IOException {
+        if (envelope.remaining() < Integer.BYTES) throw new IOException("Truncated recovery block length");
+        int length = envelope.getInt();
+        if (length <= 0 || length > MAX_BYTES || length > envelope.remaining()) {
+            throw new IOException("Invalid recovery block length");
+        }
+        ByteBuffer field = envelope.slice();
+        field.limit(length);
+        envelope.position(envelope.position() + length);
+        return field;
+    }
+
+    private static void verifySite(ByteBuffer block, Site expected) throws IOException {
+        if (block.remaining() < 32 || !hasMagic(block, NATIVE_BLOCK_MAGIC)) {
+            throw new IOException("Missing or truncated native recovery block header");
+        }
+        block.getInt();
+        Site actual = new Site(new UUID(block.getLong(), block.getLong()),
+                block.getInt(), block.getInt(), block.getInt());
+        if (!expected.equals(actual)) throw new IOException("Native recovery block site differs from receipt");
     }
 
     public static Image decode(byte[] bytes) throws IOException {

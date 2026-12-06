@@ -246,6 +246,7 @@ public final class RocketRecoveryJournal {
             if (hasPending(receipt.source())) {
                 throw new java.nio.file.FileAlreadyExistsException(pending(receipt.source()).toString());
             }
+            RocketRecoveryImage.validateNativeSiteBinding(receipt.image, receipt.source(), receipt.destination());
             Set<Site> requested = occupiedSites(receipt.source(), receipt.destination());
             Inspection index = inspectIndex();
             for (Site site : requested) {
@@ -279,7 +280,9 @@ public final class RocketRecoveryJournal {
                 if (!source.equals(storedSource) || length <= 0 || length > MAX_IMAGE || length != in.available()) {
                     throw new IOException("Invalid recovery record identity or image length");
                 }
-                return new Receipt(storedSource, destination, attempt, in.readNBytes(length));
+                byte[] image = in.readNBytes(length);
+                RocketRecoveryImage.validateNativeSiteBinding(image, storedSource, destination);
+                return new Receipt(storedSource, destination, attempt, image);
             }
         }
     }
@@ -560,6 +563,7 @@ public final class RocketRecoveryJournal {
     }
 
     private static byte[] encode(Receipt receipt) throws IOException {
+        RocketRecoveryImage.validateNativeSiteBinding(receipt.image, receipt.source(), receipt.destination());
         try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
             out.writeInt(MAGIC);
             writeSite(out, receipt.source());

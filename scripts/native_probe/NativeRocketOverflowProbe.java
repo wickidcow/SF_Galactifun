@@ -762,6 +762,17 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         var prepare = journalType.getMethod("prepare", receiptType);
         var hasPending = journalType.getMethod("hasPending", siteType);
         if ((boolean) hasPending.invoke(journal, sourceSite)) throw new AssertionError("Unexpected fixture reservation");
+        // A valid captured native image must not be admitted with a different outer destination.
+        Object differentTarget = siteConstructor.newInstance(destination.getWorld().getUID(),
+                destination.getX() + 1, destination.getY(), destination.getZ());
+        Object inconsistent = receiptType.getConstructor(siteType, siteType, UUID.class, byte[].class)
+                .newInstance(sourceSite, differentTarget, UUID.randomUUID(), bytes);
+        Map<String, String> beforeWrongSite = journalDigests(directory);
+        expectJournalIoFailure(prepare, journal, inconsistent);
+        if ((boolean) hasPending.invoke(journal, sourceSite)
+                || !beforeWrongSite.equals(journalDigests(directory))) {
+            throw new AssertionError("Mismatched native site mutated journal");
+        }
         prepare.invoke(journal, receipt);
         Object reopened = journalType.getConstructor(Path.class).newInstance(directory);
         Object read = journalType.getMethod("readPending", siteType).invoke(reopened, sourceSite);
