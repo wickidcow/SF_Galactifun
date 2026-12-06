@@ -85,6 +85,9 @@ def verify_logs(server, client, boot):
     generation = f"NATIVE_GENERATION_INITIALIZED boot={boot} simpleWorlds=4 moonSeedParity=true"
     require(clean.count(generation) == 1 and clean.index(generation) < clean.index("NATIVE_TELEPORT_READY"),
             "Missing startup terrain initialization and seed-parity receipt")
+    relic = f"NATIVE_RELIC_HANDOFF boot={boot} registered=2 changedBlockUntouched=true"
+    require(clean.count(relic) == 1 and clean.index(relic) < clean.index(marker),
+            "Missing exact generated relic handoff and restart receipt")
     require("NATIVE_TELEPORT_FAIL" not in clean, "Native failure marker present")
     require(not re.search(r"\b(?:ERROR|SEVERE|FATAL)\b|\bException\b|Accessing (?:poi|chunk)|"
                           r"Watchdog|off[- ](?:main|owner)|AsyncCatcher|Asynchronous (?:entity|chunk|world)|"
@@ -98,7 +101,8 @@ def verify_logs(server, client, boot):
     require("Saving players" in clean and "Saving worlds" in clean, "Missing normal save/shutdown receipt")
     return {"boot": boot, "cases": CASES[boot], "native_events": NATIVE_EVENTS[boot],
             "connected_sessions": sessions, "simple_worlds_initialized": 4,
-            "moon_seed_parity": True, "complete_logs_checked": True}
+            "moon_seed_parity": True, "generated_relics_registered": 2,
+            "changed_relic_block_untouched": True, "complete_logs_checked": True}
 
 
 def run_boot(server, evidence, paper, java, boot):
@@ -161,7 +165,9 @@ def main():
     for name, expected in BRIDGE_SHA.items():
         require(digest(args.bridge_dir / name) == expected, "Pinned test-only bridge mismatch: " + name)
     inputs = [PROBE, CLIENT, CLIENT.parent / "package.json", CLIENT.parent / "package-lock.json", Path(__file__).resolve(),
-              SOURCE / "src/main/java/io/github/addoncommunity/galactifun/api/worlds/SimpleAlienWorld.java"]
+              SOURCE / "src/main/java/io/github/addoncommunity/galactifun/api/worlds/SimpleAlienWorld.java",
+              SOURCE / "src/main/java/io/github/addoncommunity/galactifun/api/worlds/populators/relics/RelicRegistration.java",
+              SOURCE / "src/main/java/io/github/addoncommunity/galactifun/api/worlds/populators/relics/FallenSatellitePopulator.java"]
     (evidence / "inputs.json").write_text(json.dumps({
         "source_commit": args.source_commit, "source_tree": args.source_tree,
         "paper_sha256": PAPER_SHA, "core_sha256": CORE_SHA, "addon_sha256": args.addon_sha256,
