@@ -61,6 +61,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
     private String foreignSourcePdc;
     private int writerCalls;
     private int sourceWrites;
+    private Block committedJournalDestination;
 
     @Override public void onEnable() {
         Bukkit.getPluginManager().registerEvents(this, this);
@@ -159,7 +160,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                             "source_after", "source_data_after", "fresh_wrapper");
             List<String> scheduled = new ArrayList<>(cases);
             if (!System.getProperty("galactifun.overflow.mode", "fixed").equals("baseline")) {
-                scheduled.addAll(List.of("journal_success", "journal_cancel", "journal_outcome_conflict"));
+                scheduled.addAll(List.of("journal_success", "journal_shared_destination", "journal_cancel", "journal_outcome_conflict"));
             }
             runNextCase(addon, world, List.copyOf(scheduled), cases.size(), 0);
         } catch (Throwable failure) {
@@ -303,6 +304,10 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         expectedDelivery.add(rocketItem.getItem().clone());
         expectedDelivery.addAll(cargo);
         row.put("expectedDelivery", expectedDelivery.stream().map(NativeRocketOverflowProbe::stack).toList());
+        if (name.equals("journal_shared_destination")) {
+            verifySharedJournalDestination(loader, rocket, menu, cargo, expectedDelivery, foreignEntity);
+            return;
+        }
         if (name.startsWith("journal_")) {
             verifyJournaledTransfer(loader, name, rocket, destination, inventory, menu, cargo, expectedDelivery, cancelled, foreignEntity);
             return;
@@ -492,10 +497,93 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             if (!(boolean) journalType.getMethod("hasPending", siteType).invoke(reopened, site))
                 throw new AssertionError("Journaled transfer lost pending reservation");
             write(name + ".json", Map.of("outcome", expectedOutcome, "overflow", expected, "pending", true, "verified", true));
+            if (name.equals("journal_success")) committedJournalDestination = destination;
             getLogger().info("NATIVE_JOURNALED_TRANSFER_VERIFIED " + name);
         } finally {
             activeCase = null;
         }
+    }
+
+    // A second real rocket uses the first attempt's committed chest and reopened journal.
+    // Neither the winning delivery nor the rejected source may change.
+    private void verifySharedJournalDestination(ClassLoader loader, Block rocket,
+            me.mrCookieSlime.Slimefun.api.inventory.BlockMenu menu, List<ItemStack> cargo,
+            List<ItemStack> delivery, Item foreign) throws Exception {
+        Block target = committedJournalDestination;
+        if (target == null || !(target.getState() instanceof Chest chest))
+            throw new AssertionError("Committed native journal destination missing");
+        Inventory destination = chest.getBlockInventory();
+        List<?> destinationBefore = stacks(destination.getStorageContents());
+        byte[] sourcePdc = ((Skull) rocket.getState()).getPersistentDataContainer().serializeToBytes();
+        String blockBefore = rocket.getBlockData().getAsString();
+        var sourceDataBefore = Map.copyOf(Slimefun.getDatabaseManager().getBlockDataController()
+                .getBlockData(rocket.getLocation()).getAllData());
+        byte[] fuel = menu.getItemInSlot(49).serializeAsBytes();
+        Class<?> journalType = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryJournal");
+        Class<?> siteType = loader.loadClass(journalType.getName() + "$Site");
+        Class<?> transferType = loader.loadClass("io.github.addoncommunity.galactifun.util.RocketCargoTransfer");
+        var transfer = transferType.getDeclaredMethod("transferWithRecovery", Block.class, Block.class,
+                Inventory.class, List.class, journalType);
+        transfer.setAccessible(true);
+        Path directory = getDataFolder().toPath().resolve("journal_success");
+        Object reopened = journalType.getConstructor(Path.class).newInstance(directory);
+        var constructor = siteType.getConstructor(UUID.class, int.class, int.class, int.class);
+        Object targetSite = constructor.newInstance(target.getWorld().getUID(), target.getX(), target.getY(), target.getZ());
+        Object sourceSite = constructor.newInstance(rocket.getWorld().getUID(), rocket.getX(), rocket.getY(), rocket.getZ());
+        if (!(boolean) journalType.getMethod("isReserved", siteType).invoke(reopened, targetSite)
+                || (boolean) journalType.getMethod("hasPending", siteType).invoke(reopened, sourceSite))
+            throw new AssertionError("Shared target reservation setup differs");
+        Map<String, String> recordsBefore = journalDigests(directory);
+        activeCase = "journal_shared_destination";
+        cancelAt = 0;
+        spawnCount = 0;
+        events.clear();
+        seenEntities.clear();
+        spawnEvents.clear();
+        destinationSpawnEvents.clear();
+        try {
+            try {
+                transfer.invoke(null, rocket, target, destination, delivery.subList(0, 2), reopened);
+                throw new AssertionError("Shared destination admitted a second native transfer");
+            } catch (java.lang.reflect.InvocationTargetException failure) {
+                Throwable cause = failure.getCause();
+                if (!cause.getClass().getName().endsWith("$TransferException")
+                        || (boolean) cause.getClass().getMethod("rollbackComplete").invoke(cause)
+                        || !(cause.getCause() instanceof java.io.UncheckedIOException io)
+                        || !(io.getCause() instanceof java.nio.file.FileAlreadyExistsException)) throw failure;
+            }
+            if (spawnCount != 0 || !spawnEvents.isEmpty() || !destinationSpawnEvents.isEmpty()
+                    || !foreign.isValid() || !destinationBefore.equals(stacks(((Chest) target.getState()).getBlockInventory().getStorageContents()))
+                    || !recordsBefore.equals(journalDigests(directory))
+                    || (boolean) journalType.getMethod("hasPending", siteType).invoke(reopened, sourceSite)
+                    || !(boolean) journalType.getMethod("isReserved", siteType).invoke(reopened, targetSite)
+                    || !blockBefore.equals(rocket.getBlockData().getAsString())
+                    || !Arrays.equals(sourcePdc, ((Skull) rocket.getState()).getPersistentDataContainer().serializeToBytes())
+                    || !sourceDataBefore.equals(Slimefun.getDatabaseManager().getBlockDataController()
+                            .getBlockData(rocket.getLocation()).getAllData())
+                    || !Arrays.equals(fuel, menu.getItemInSlot(49).serializeAsBytes()))
+                throw new AssertionError("Shared destination rejection mutated native state or evidence");
+            for (int i = 0; i < cargo.size(); i++) {
+                if (!Arrays.equals(cargo.get(i).serializeAsBytes(), menu.getItemInSlot(i).serializeAsBytes()))
+                    throw new AssertionError("Shared destination rejection mutated cargo");
+            }
+            write("journal_shared_destination.json", Map.of("verified", true, "newSpawnEvents", spawnCount,
+                    "retainedReceiptDigests", recordsBefore, "destinationUnchanged", true, "sourceUnchanged", true));
+            getLogger().info("NATIVE_JOURNALED_TRANSFER_VERIFIED journal_shared_destination");
+        } finally {
+            activeCase = null;
+        }
+    }
+
+    private static Map<String, String> journalDigests(Path directory) throws Exception {
+        Map<String, String> digests = new java.util.TreeMap<>();
+        try (var entries = Files.list(directory)) {
+            for (Path file : entries.toList()) {
+                digests.put(file.getFileName().toString(),
+                        java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file))));
+            }
+        }
+        return Map.copyOf(digests);
     }
 
     private static void expectJournalIoFailure(java.lang.reflect.Method method, Object receiver, Object... args) throws Exception {

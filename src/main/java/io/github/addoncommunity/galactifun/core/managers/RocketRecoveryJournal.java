@@ -32,6 +32,9 @@ public final class RocketRecoveryJournal {
     private static final int MAX_RECORD = MAX_IMAGE + 256;
     private static final int DIGEST_SIZE = 32;
     private static final int OVERFLOW_MAGIC = 0x47464f31;
+    // Draft safety limits: refuse oversized recovery sets, never truncate or discard evidence.
+    static final int MAX_INSPECTION_ENTRIES = 1024;
+    static final long MAX_INSPECTION_BYTES = 128L * 1024 * 1024;
     // One plugin classloader admits at most one new receipt at a time, even across journal instances.
     private static final Object ADMISSION_LOCK = new Object();
     private final Path directory;
@@ -97,6 +100,12 @@ public final class RocketRecoveryJournal {
      * inspection, never becoming an empty registry. An outcome never releases a reservation.
      */
     public List<PendingSummary> inspectPending() throws IOException {
+        return inspectIndex().summaries();
+    }
+
+    private record Inspection(List<PendingSummary> summaries, Set<Site> sites, Set<UUID> attempts) {}
+
+    private Inspection inspectIndex() throws IOException {
         Set<String> names = entryNames();
         Set<String> recognized = new HashSet<>();
         List<PendingSummary> summaries = new ArrayList<>();
@@ -124,14 +133,25 @@ public final class RocketRecoveryJournal {
         if (!recognized.equals(names) || !names.equals(entryNames())) {
             throw new IOException("Unknown, orphaned or changing recovery journal entries");
         }
-        return List.copyOf(summaries);
+        return new Inspection(List.copyOf(summaries), Set.copyOf(reservedSites), Set.copyOf(attempts));
     }
 
     private Set<String> entryNames() throws IOException {
         requireDirectory();
         Set<String> names = new TreeSet<>();
+        long totalBytes = 0;
         try (var entries = Files.newDirectoryStream(directory)) {
-            for (Path entry : entries) names.add(entry.getFileName().toString());
+            for (Path entry : entries) {
+                if (names.size() >= MAX_INSPECTION_ENTRIES) throw new IOException("Recovery journal entry inspection limit exceeded");
+                var attributes = Files.readAttributes(entry, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (!attributes.isRegularFile()) throw new IOException("Invalid recovery journal entry: " + entry.getFileName());
+                long size = attributes.size();
+                if (size < 0 || size > MAX_RECORD || size > MAX_INSPECTION_BYTES - totalBytes) {
+                    throw new IOException("Recovery journal byte inspection limit exceeded");
+                }
+                totalBytes += size;
+                names.add(entry.getFileName().toString());
+            }
         } catch (java.nio.file.DirectoryIteratorException failure) {
             throw failure.getCause();
         }
@@ -177,10 +197,7 @@ public final class RocketRecoveryJournal {
     /** Read-only, fail-closed check of source, physical pad and landing sites. Outcomes do not unlock. */
     public boolean isReserved(Site site) throws IOException {
         Objects.requireNonNull(site);
-        for (PendingSummary summary : inspectPending()) {
-            if (occupiedSites(summary.source(), summary.destination()).contains(site)) return true;
-        }
-        return false;
+        return inspectIndex().sites().contains(site);
     }
 
     /**
@@ -195,15 +212,14 @@ public final class RocketRecoveryJournal {
                 throw new java.nio.file.FileAlreadyExistsException(pending(receipt.source()).toString());
             }
             Set<Site> requested = occupiedSites(receipt.source(), receipt.destination());
-            for (PendingSummary summary : inspectPending()) {
-                for (Site site : occupiedSites(summary.source(), summary.destination())) {
-                    if (requested.contains(site)) {
-                        throw new java.nio.file.FileAlreadyExistsException("Recovery site already reserved: " + site);
-                    }
+            Inspection index = inspectIndex();
+            for (Site site : requested) {
+                if (index.sites().contains(site)) {
+                    throw new java.nio.file.FileAlreadyExistsException("Recovery site already reserved: " + site);
                 }
-                if (summary.attempt().equals(receipt.attempt())) {
-                    throw new IOException("Recovery attempt identity already exists");
-                }
+            }
+            if (index.attempts().contains(receipt.attempt())) {
+                throw new IOException("Recovery attempt identity already exists");
             }
             writeOnce(pending(receipt.source()), encode(receipt));
         }

@@ -233,6 +233,26 @@ class RocketRecoveryJournalTest {
     }
 
     @Test
+    void oversizedInspectionFailsClosedWithoutDeletingOrAdmitting() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var receipt = new Receipt(source, destination, UUID.randomUUID(), bytes);
+        journal.prepare(receipt);
+        byte[] original = Files.readAllBytes(pending(source));
+        for (int i = 0; i < RocketRecoveryJournal.MAX_INSPECTION_ENTRIES; i++) {
+            Files.createFile(directory.resolve("extra-" + i));
+        }
+        var fresh = new Site(source.world(), 11, 22, 33);
+        assertThrows(IOException.class, journal::inspectPending);
+        assertThrows(IOException.class, () -> journal.isReserved(fresh));
+        assertThrows(IOException.class, () -> journal.prepare(new Receipt(fresh, destination, UUID.randomUUID(), bytes)));
+        assertFalse(journal.hasPending(fresh));
+        assertArrayEquals(original, Files.readAllBytes(pending(source)));
+        try (var entries = Files.list(directory)) {
+            assertEquals(RocketRecoveryJournal.MAX_INSPECTION_ENTRIES + 1L, entries.count());
+        }
+    }
+
+    @Test
     void unknownAndMisnamedEntriesFailStartupInspection() throws Exception {
         var journal = new RocketRecoveryJournal(directory);
         Path unknown = directory.resolve("unexpected");
