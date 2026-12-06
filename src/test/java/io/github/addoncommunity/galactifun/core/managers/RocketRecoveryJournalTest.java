@@ -147,7 +147,7 @@ class RocketRecoveryJournalTest {
         assertTrue(summaries.contains(new RocketRecoveryJournal.PendingSummary(
                 source, destination, receipt.attempt(), Optional.of(Outcome.COMMITTED_IN_MEMORY))));
         assertTrue(summaries.contains(new RocketRecoveryJournal.PendingSummary(
-                other.source(), destination, other.attempt(), Optional.empty())));
+                other.source(), other.destination(), other.attempt(), Optional.empty())));
         assertTrue(journal.hasPending(source));
         assertTrue(journal.hasPending(other.source()));
         Files.write(pending(other.source()), new byte[] {1});
