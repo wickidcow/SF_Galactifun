@@ -492,6 +492,37 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                     if (!Arrays.equals(cargo.get(i).serializeAsBytes(), menu.getItemInSlot(i).serializeAsBytes()))
                         throw new AssertionError("Duplicate journal mutated cargo");
             }
+            // Compare actual native slot bytes against the persisted before/after plan.
+            // This is read-only evidence; no journal outcome or matching slots authorize replay.
+            Class<?> observation = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryObservation");
+            var compare = observation.getMethod("compare", byte[].class, Map.class, Map.class);
+            byte[] prepared = (byte[]) receiptType.getMethod("image").invoke(receipt);
+            Map<Integer, byte[]> cargoObservation = new java.util.LinkedHashMap<>();
+            Map<Integer, byte[]> landingObservation = new java.util.LinkedHashMap<>();
+            for (int i = 0; i < 36; i++) {
+                ItemStack item = menu.getItemInSlot(i);
+                cargoObservation.put(i, item == null || item.getType().isAir() ? new byte[0] : item.serializeAsBytes());
+            }
+            for (int i = 0; i < inventory.getSize(); i++) {
+                ItemStack item = inventory.getItem(i);
+                landingObservation.put(i, item == null || item.getType().isAir() ? new byte[0] : item.serializeAsBytes());
+            }
+            var originalDigests = journalDigests(directory);
+            Object observed = compare.invoke(null, prepared, cargoObservation, landingObservation);
+            String expectedState = cancelled == 0 ? "AFTER_ONLY" : "BEFORE_ONLY";
+            for (String group : List.of("cargo", "landing")) {
+                Object slots = observed.getClass().getMethod(group).invoke(observed);
+                if (!slots.getClass().getMethod("state").invoke(slots).toString().equals(expectedState))
+                    throw new AssertionError("Native slot observation did not match " + group + " " + expectedState);
+            }
+            // A missing observation must not be interpreted as an empty physical slot.
+            cargoObservation.remove(0);
+            Object incomplete = compare.invoke(null, prepared, cargoObservation, landingObservation);
+            Object incompleteCargo = incomplete.getClass().getMethod("cargo").invoke(incomplete);
+            if (!incompleteCargo.getClass().getMethod("state").invoke(incompleteCargo).toString().equals("INCOMPLETE")
+                    || !originalDigests.equals(journalDigests(directory)))
+                throw new AssertionError("Missing native observation accepted or journal modified");
+            getLogger().info("NATIVE_RECOVERY_SLOT_OBSERVATION_VERIFIED " + name + " " + expectedState);
             if (outcomeConflict) expectJournalIoFailure(journalType.getMethod("inspectPending"), reopened);
             else journalType.getMethod("inspectPending").invoke(reopened);
             if (!(boolean) journalType.getMethod("hasPending", siteType).invoke(reopened, site))

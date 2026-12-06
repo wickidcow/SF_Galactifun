@@ -58,3 +58,8 @@ Overflow entity UUIDs are now unique across the complete outstanding journal, no
 ## Committed outcome completeness (draft)
 
 A COMMITTED_IN_MEMORY receipt requires every planned overflow index to have its matching verified admission before writing the outcome. Startup inspection and direct outcome reads reject a committed record whose admission evidence is missing, even when the outcome checksum itself is intact. Partial overflow may still be recorded as UNCERTAIN or ROLLED_BACK_IN_MEMORY; no outcome unlocks a reservation. The extra full validation on the commit path remains a conservative draft-only synchronous operation. Tests cover missing, intent-only, partially admitted and complete plans, missing admission after restart, and preservation of the original pending/outcome bytes. This does not certify the native entity or world save, and is not a completion or replay protocol.
+
+
+## Read-only physical observation (draft)
+
+The new comparator consumes detached native slot images, distinguishes exact before-only, after-only, unchanged, mixed, different and incomplete observations, requires all 36 original cargo slots and every landing slot, and does not infer an empty item from missing evidence. Results are immutable and cannot authorize completion, unlock, replay or refund. The native overflow fixture compares the actual physical cargo and landing bytes after delivery, rollback and terminal write conflict, then removes an observation (not a physical item) to prove incomplete evidence is rejected. Original journal digests must remain exact. This is an inspection primitive for future restart reconciliation, not an actual post-crash world read or proof of block identity, entity persistence or saved-world ordering. No live activation.
