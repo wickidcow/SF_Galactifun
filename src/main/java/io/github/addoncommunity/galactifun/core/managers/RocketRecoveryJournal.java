@@ -110,7 +110,7 @@ public final class RocketRecoveryJournal {
     }
 
     private record Inspection(List<PendingSummary> summaries, Set<Site> sites, Set<UUID> attempts,
-                              long reservedEntries, long reservedBytes) {}
+                              Set<UUID> overflowEntities, long reservedEntries, long reservedBytes) {}
 
     private record Budget(long entries, long bytes) {}
 
@@ -128,6 +128,7 @@ public final class RocketRecoveryJournal {
         List<PendingSummary> summaries = new ArrayList<>();
         Set<Site> reservedSites = new HashSet<>();
         Set<UUID> attempts = new HashSet<>();
+        Set<UUID> overflowEntities = new HashSet<>();
         long reservedEntries = 0;
         long reservedBytes = 0;
         for (String name : names) {
@@ -145,6 +146,9 @@ public final class RocketRecoveryJournal {
             recognized.add(name);
             if (outcome.isPresent()) recognized.add(outcomePath(receipt).getFileName().toString());
             for (OverflowEvidence evidence : inspectOverflow(receipt, names)) {
+                if (!overflowEntities.add(evidence.entity())) {
+                    throw new IOException("Duplicate overflow entity identity across outstanding attempts");
+                }
                 recognized.add(overflowPath(receipt, evidence.index(), false).getFileName().toString());
                 if (evidence.admitted()) {
                     recognized.add(overflowPath(receipt, evidence.index(), true).getFileName().toString());
@@ -156,7 +160,7 @@ public final class RocketRecoveryJournal {
             throw new IOException("Unknown, orphaned or changing recovery journal entries");
         }
         return new Inspection(List.copyOf(summaries), Set.copyOf(reservedSites), Set.copyOf(attempts),
-                reservedEntries, reservedBytes);
+                Set.copyOf(overflowEntities), reservedEntries, reservedBytes);
     }
 
     private Set<String> entryNames() throws IOException {
@@ -411,10 +415,13 @@ public final class RocketRecoveryJournal {
             byte[] prepared = exactPrepared(receipt);
             byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
             if (!Arrays.equals(planned, nativeItem)) throw new IOException("Overflow item differs from plan");
-            for (OverflowEvidence existing : readOverflowEvidence(receipt)) {
-                if (existing.index() != index && existing.entity().equals(entity)) {
-                    throw new IOException("Overflow entity already assigned to another slot");
-                }
+            // Preserve CREATE_NEW duplicate-slot semantics, but reject a reused entity
+            // anywhere in the outstanding recovery set before creating new evidence.
+            if (Files.exists(overflowPath(receipt, index, false), LinkOption.NOFOLLOW_LINKS)) {
+                throw new java.nio.file.FileAlreadyExistsException(overflowPath(receipt, index, false).toString());
+            }
+            if (inspectIndex().overflowEntities().contains(entity)) {
+                throw new IOException("Overflow entity already assigned to an outstanding attempt");
             }
             writeOnce(overflowPath(receipt, index, false),
                     overflowRecord(receipt, digest(prepared), index, world, entity, planned, false));
@@ -432,6 +439,8 @@ public final class RocketRecoveryJournal {
             byte[] prepared = exactPrepared(receipt);
             byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
             if (!Arrays.equals(planned, nativeItem)) throw new IOException("Admitted overflow item differs from plan");
+            // A corrupt or conflicting outstanding record cannot authorize admission.
+            inspectIndex();
             OverflowEvidence intent = readOverflowRecord(receipt, digest(prepared), planned, index, false);
             if (!intent.world().equals(world) || !intent.entity().equals(entity)) {
                 throw new IOException("Admitted overflow entity differs from intent");

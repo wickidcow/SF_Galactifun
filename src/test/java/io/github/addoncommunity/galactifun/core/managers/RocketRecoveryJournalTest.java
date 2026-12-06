@@ -502,6 +502,85 @@ class RocketRecoveryJournalTest {
         assertEquals(1, journal.inspectPending().size());
     }
 
+
+    @Test
+    void crossAttemptEntityIdentityCannotBeReusedEvenAfterOutcome() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var first = overflowReceipt();
+        var second = new Receipt(new Site(source.world(), 11, 22, 33),
+                new Site(destination.world(), 44, 55, 66), UUID.randomUUID(), first.image());
+        var entity = UUID.randomUUID();
+        journal.prepare(first);
+        journal.prepare(second);
+        journal.recordOverflowIntent(first, 0, destination.world(), entity, new byte[] {7});
+        journal.recordOverflowAdmission(first, 0, destination.world(), entity, new byte[] {7});
+        journal.recordOutcome(first, Outcome.UNCERTAIN);
+        var reopened = new RocketRecoveryJournal(directory);
+        assertThrows(IOException.class, () -> reopened.recordOverflowIntent(
+                second, 0, second.destination().world(), entity, new byte[] {7}));
+        assertTrue(reopened.readOverflowEvidence(second).isEmpty());
+        assertEquals(2, reopened.inspectPending().size());
+        // Reconstruct validly checksummed conflicting evidence from an independent directory.
+        Path foreign = Files.createTempDirectory(directory.getParent(), "rocket-foreign-");
+        var independent = new RocketRecoveryJournal(foreign);
+        independent.prepare(second);
+        independent.recordOverflowIntent(second, 0, second.destination().world(), entity, new byte[] {7});
+        String prefix = second.source().world() + "_" + second.source().x() + "_" + second.source().y()
+                + "_" + second.source().z() + "_" + second.attempt() + "_overflow_";
+        Path conflicting = directory.resolve(prefix + "0.intent");
+        Files.copy(foreign.resolve(conflicting.getFileName()), conflicting);
+        byte[] retained = Files.readAllBytes(conflicting);
+        assertThrows(IOException.class, reopened::inspectPending);
+        assertThrows(IOException.class, () -> reopened.recordOverflowAdmission(
+                second, 0, second.destination().world(), entity, new byte[] {7}));
+        assertArrayEquals(retained, Files.readAllBytes(conflicting));
+        assertTrue(reopened.hasPending(first.source()));
+        assertTrue(reopened.hasPending(second.source()));
+    }
+
+    @Test
+    void abruptJvmExitPreservesOverflowBoundariesAndRejectsPartialAdmission() throws Exception {
+        for (String mode : new String[] {"overflow-intent", "overflow-admitted", "overflow-outcome", "overflow-partial"}) {
+            Path journalDir = Files.createDirectory(directory.resolve(mode));
+            var attempt = UUID.randomUUID();
+            var entity = UUID.randomUUID();
+            String cp = Path.of(RocketRecoveryJournal.class.getProtectionDomain().getCodeSource().getLocation().toURI())
+                    + java.io.File.pathSeparator
+                    + Path.of(RocketRecoveryCrashFixture.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            Path log = directory.resolve(mode + ".log");
+            var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-cp", cp, RocketRecoveryCrashFixture.class.getName(), journalDir.toString(), mode,
+                    source.world().toString(), destination.world().toString(), attempt.toString(), entity.toString())
+                    .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            try {
+                assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Overflow crash fixture did not terminate");
+                assertEquals(73, process.exitValue(), Files.readString(log));
+            } finally {
+                if (process.isAlive()) process.destroyForcibly();
+            }
+            var reopened = new RocketRecoveryJournal(journalDir);
+            var receipt = reopened.readPending(source);
+            assertEquals(attempt, receipt.attempt());
+            assertArrayEquals(overflowReceipt().image(), receipt.image());
+            assertTrue(reopened.hasPending(source));
+            if (mode.equals("overflow-partial")) {
+                assertThrows(IOException.class, reopened::inspectPending);
+                assertThrows(IOException.class, () -> reopened.readOverflowEvidence(receipt));
+                assertThrows(IOException.class, () -> reopened.recordOverflowAdmission(
+                        receipt, 0, destination.world(), entity, new byte[] {7}));
+            } else {
+                assertEquals(java.util.List.of(new RocketRecoveryJournal.OverflowEvidence(
+                        0, destination.world(), entity, !mode.equals("overflow-intent"))),
+                        reopened.readOverflowEvidence(receipt));
+                assertEquals(mode.equals("overflow-outcome") ? Optional.of(Outcome.UNCERTAIN) : Optional.empty(),
+                        reopened.readOutcome(receipt));
+                assertTrue(reopened.isReserved(destination));
+                assertEquals(1, reopened.inspectPending().size());
+            }
+            assertThrows(FileAlreadyExistsException.class, () -> reopened.prepare(receipt));
+        }
+    }
+
     private static boolean prepare(RocketRecoveryJournal journal, Receipt receipt, CountDownLatch gate) throws Exception {
         gate.await();
         try {
