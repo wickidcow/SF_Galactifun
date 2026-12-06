@@ -1,6 +1,8 @@
 package test.galactifun;
 
 import com.destroystokyo.paper.event.player.PlayerTeleportEndGatewayEvent;
+import io.github.addoncommunity.galactifun.Galactifun;
+import io.github.addoncommunity.galactifun.api.worlds.SimpleAlienWorld;
 import io.github.addoncommunity.galactifun.base.BaseUniverse;
 import io.github.addoncommunity.galactifun.base.BaseItems;
 import io.github.addoncommunity.galactifun.base.items.StargateController;
@@ -32,6 +34,7 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.util.noise.SimplexOctaveGenerator;
 
 /** Disposable connected-player fixture; exercises actual Paper teleport events, not a proxy Player. */
 public final class NativeTeleportPermitProbe extends JavaPlugin implements Listener {
@@ -56,8 +59,50 @@ public final class NativeTeleportPermitProbe extends JavaPlugin implements Liste
     public void onEnable() {
         if (boot != 1 && boot != 2) throw new IllegalStateException("Invalid disposable probe boot");
         sentinel = new NamespacedKey(this, "historical_sentinel");
+        verifyGenerationInitialized();
         Bukkit.getPluginManager().registerEvents(this, this);
         getLogger().info("NATIVE_TELEPORT_READY boot=" + boot);
+    }
+
+    /** No fixture chunk requests or player login may initialize the production generator first. */
+    private void verifyGenerationInitialized() {
+        try {
+            var initialized = SimpleAlienWorld.class.getDeclaredField("generationInitialized");
+            initialized.setAccessible(true);
+            var terrain = SimpleAlienWorld.class.getDeclaredField("generator");
+            terrain.setAccessible(true);
+            var crater = SimpleAlienWorld.class.getDeclaredField("craterGenerator");
+            crater.setAccessible(true);
+            int count = 0;
+            for (var planet : Galactifun.worldManager().spaceWorlds()) {
+                if (planet instanceof SimpleAlienWorld simple) {
+                    require(initialized.getBoolean(simple) && terrain.get(simple) != null,
+                            "Registered simple world still depends on lazy terrain initialization: " + planet.world().getName());
+                    count++;
+                }
+            }
+            require(count == 4, "Expected all four built-in simple alien worlds");
+            var moon = BaseUniverse.THE_MOON;
+            long seed = moon.world().getSeed();
+            var expectedTerrain = new SimplexOctaveGenerator(seed, 8);
+            expectedTerrain.setScale(0.01);
+            var expectedCrater = new SimplexOctaveGenerator(seed, 3);
+            expectedCrater.setScale(0.01);
+            var actualTerrain = (SimplexOctaveGenerator) terrain.get(moon);
+            var actualCrater = (SimplexOctaveGenerator) crater.get(moon);
+            require(actualCrater != null, "Moon crater generator is not initialized");
+            for (int[] point : new int[][] {{0, 0}, {-144, -144}, {-16, -112}, {4097, -8193}}) {
+                require(Double.doubleToLongBits(actualTerrain.noise(point[0], point[1], 0.5, 0.5, true))
+                                == Double.doubleToLongBits(expectedTerrain.noise(point[0], point[1], 0.5, 0.5, true)),
+                        "Moon terrain seed/scale changed");
+                require(Double.doubleToLongBits(actualCrater.noise(point[0], point[1], 0.5, 0.1, true))
+                                == Double.doubleToLongBits(expectedCrater.noise(point[0], point[1], 0.5, 0.1, true)),
+                        "Moon crater seed/scale changed");
+            }
+            getLogger().info("NATIVE_GENERATION_INITIALIZED boot=" + boot + " simpleWorlds=4 moonSeedParity=true");
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Could not inspect registered terrain initialization", failure);
+        }
     }
 
     private static void require(boolean condition, String message) {
