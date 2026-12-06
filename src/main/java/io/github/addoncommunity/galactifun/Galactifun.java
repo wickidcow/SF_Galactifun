@@ -11,6 +11,7 @@ import org.bukkit.generator.ChunkGenerator;
 
 import io.github.addoncommunity.galactifun.api.worlds.AlienWorld;
 import io.github.addoncommunity.galactifun.api.worlds.PlanetaryWorld;
+import io.github.addoncommunity.galactifun.api.worlds.populators.relics.RelicRegistration;
 import io.github.addoncommunity.galactifun.base.BaseAlien;
 import io.github.addoncommunity.galactifun.base.BaseItems;
 import io.github.addoncommunity.galactifun.base.BaseMats;
@@ -28,6 +29,7 @@ import io.github.addoncommunity.galactifun.core.managers.AlienManager;
 import io.github.addoncommunity.galactifun.core.managers.ProtectionManager;
 import io.github.addoncommunity.galactifun.core.managers.WorldManager;
 import io.github.addoncommunity.galactifun.core.managers.StargateRegistry;
+import io.github.addoncommunity.galactifun.util.TeleportAccess;
 import io.github.mooy1.infinitylib.common.Scheduler;
 import io.github.mooy1.infinitylib.core.AbstractAddon;
 import io.github.mooy1.infinitylib.metrics.bukkit.Metrics;
@@ -108,6 +110,7 @@ public final class Galactifun extends AbstractAddon {
         CoreItemGroup.setup(this);
         BaseMats.setup();
         BaseItems.setup(this);
+        new RelicRegistration(this).start();
 
         // Verify the fully initialized world registry, then log the normal startup banner.
         Scheduler.run(() -> {
@@ -134,6 +137,8 @@ public final class Galactifun extends AbstractAddon {
 
     @Override
     protected void disable() {
+        TeleportAccess.shutdown();
+        io.github.addoncommunity.galactifun.base.items.StargateController.clearTravelRequests();
         StargateRegistry.shutdown();
         if (shouldDisable) {
             instance = null;

@@ -543,19 +543,30 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         for (Entity entity : playerWorld.getEntities()) {
             if ((entity instanceof LivingEntity && !(entity instanceof ArmorStand)) || entity instanceof Item) {
                 if (entity.getLocation().distanceSquared(sourceLocation) <= 25) {
+                    Location landing = destBlock.getLocation().add(0, 1, 0);
+                    java.util.UUID passenger = entity.getUniqueId();
+                    java.util.logging.Logger logger = Galactifun.instance().getLogger();
+                    // Cargo has already committed. A failed passenger submission
+                    // must not leak travel authorization, replay cargo, or stop
+                    // submission for the remaining passengers.
                     if (entity instanceof Player teleportedPlayer) {
-                        TeleportAccess.grant(teleportedPlayer);
-                        if (KnowledgeLevel.get(teleportedPlayer, destination) == KnowledgeLevel.NONE) {
-                            KnowledgeLevel.BASIC.set(teleportedPlayer, destination);
+                        TeleportAccess.teleport(teleportedPlayer, landing, true, target -> {
+                            if (KnowledgeLevel.get(teleportedPlayer, destination) == KnowledgeLevel.NONE) {
+                                KnowledgeLevel.BASIC.set(teleportedPlayer, destination);
+                            }
+                            return PaperLib.teleportAsync(teleportedPlayer, target);
+                        }).whenComplete((success, failure) ->
+                                reportPassengerResult(logger, passenger, success, failure));
+                    } else {
+                        // Capture identity on the calling thread; asynchronous
+                        // completion only reports the outcome.
+                        try {
+                            PaperLib.teleportAsync(entity, landing).whenComplete((success, failure) ->
+                                    reportPassengerResult(logger, passenger, success, failure));
+                        } catch (RuntimeException failure) {
+                            reportPassengerResult(logger, passenger, false, failure);
                         }
                     }
-
-                    PaperLib.teleportAsync(entity, destBlock.getLocation().add(0, 1, 0))
-                            .whenComplete((ignored, throwable) -> {
-                                if (entity instanceof Player teleportedPlayer) {
-                                    TeleportAccess.revoke(teleportedPlayer);
-                                }
-                            });
                 } else if (entity.getLocation().distanceSquared(sourceLocation) <= 4096
                         && entity instanceof Player) {
                     showLaunchAnimation = true;
@@ -586,6 +597,16 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
                     }
                 }
             }.runTaskTimer(Galactifun.instance(), 0, 8);
+        }
+    }
+
+    private static void reportPassengerResult(java.util.logging.Logger logger, java.util.UUID passenger,
+                                              Boolean success, Throwable failure) {
+        if (failure != null) {
+            logger.log(java.util.logging.Level.WARNING,
+                    "Rocket cargo committed, but passenger teleport failed: " + passenger, failure);
+        } else if (!Boolean.TRUE.equals(success)) {
+            logger.warning("Rocket cargo committed, but passenger teleport did not succeed: " + passenger);
         }
     }
 

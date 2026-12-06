@@ -10,13 +10,14 @@ import java.util.Arrays;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 
 import javax.annotation.Nonnull;
 import javax.annotation.ParametersAreNonnullByDefault;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.NamespacedKey;
 import org.bukkit.block.Block;
 import org.bukkit.block.EndGateway;
 import org.bukkit.entity.Player;
@@ -24,8 +25,8 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.persistence.PersistentDataType;
 
 import com.destroystokyo.paper.event.player.PlayerTeleportEndGatewayEvent;
 import io.github.addoncommunity.galactifun.Galactifun;
@@ -59,8 +60,18 @@ import net.kyori.adventure.text.format.NamedTextColor;
 @SuppressWarnings("deprecation") // Slimefun Legacy 4.1.45 ChestMenu compatibility boundary.
 public final class StargateController extends SlimefunItem implements Listener {
 
-    private static NamespacedKey stargateCooldownKey() {
-        return new NamespacedKey(Galactifun.instance(), "stargate_cooldown");
+    // The historical stargate_cooldown byte is neither read nor rewritten.
+    // A saved cooldown cannot identify an active native travel request.
+    private static final StargateRequests REQUESTS = new StargateRequests();
+
+    public static void clearTravelRequests() {
+        REQUESTS.clear();
+    }
+
+    @EventHandler
+    public void onGateQuit(PlayerQuitEvent event) {
+        Player player = event.getPlayer();
+        REQUESTS.disconnect(player.getUniqueId(), player);
     }
 
     private static final int[] BACKGROUND = new int[] { 1, 2, 6, 7, 8 };
@@ -338,25 +349,53 @@ public final class StargateController extends SlimefunItem implements Listener {
         e.setCancelled(true);
 
         Player p = e.getPlayer();
-        NamespacedKey cooldownKey = stargateCooldownKey();
-        if (p.getPersistentDataContainer().has(cooldownKey, PersistentDataType.BYTE)) return;
+        StargateRequests.Entry request = REQUESTS.begin(p.getUniqueId(), p);
+        if (request == null) return;
 
-        p.getPersistentDataContainer().set(cooldownKey, PersistentDataType.BYTE, (byte) 1);
-        Scheduler.run(20, () -> p.getPersistentDataContainer().remove(cooldownKey));
-
-        String destinationAddress = SFStorage.getData(exit, "destination");
-        PaperLib.getChunkAtAsync(dest).whenComplete((chunk, throwable) -> Scheduler.run(() -> {
-            if (throwable != null) {
-                Messages.red(p, "The destination Stargate chunk could not be loaded safely.");
-                return;
-            }
-            completeTeleport(p, dest, destinationAddress);
-        }));
+        var logger = Galactifun.instance().getLogger();
+        boolean cooldownScheduled = false;
+        try {
+            // Preserve the 20-tick anti-loop window; also prevent a second
+            // request while the original chunk/teleport future is unsettled.
+            Scheduler.run(20, () -> REQUESTS.cooldownElapsed(request));
+            cooldownScheduled = true;
+            String destinationAddress = SFStorage.getData(exit, "destination");
+            Objects.requireNonNull(PaperLib.getChunkAtAsync(dest), "destination chunk future")
+                    .whenComplete((chunk, throwable) -> {
+                if (!REQUESTS.isCurrent(request)) return;
+                try {
+                    Scheduler.run(() -> {
+                        if (!REQUESTS.isCurrent(request)) return;
+                        if (throwable != null || chunk == null || !p.isOnline()) {
+                            REQUESTS.settle(request);
+                            if (p.isOnline()) Messages.red(p, "The destination Stargate chunk could not be loaded safely.");
+                            return;
+                        }
+                        try {
+                            completeTeleport(p, dest, destinationAddress)
+                                    .whenComplete((success, failure) -> REQUESTS.settle(request));
+                        } catch (RuntimeException failure) {
+                            REQUESTS.settle(request);
+                            logger.log(java.util.logging.Level.WARNING, "Stargate validation or submission failed safely", failure);
+                            if (p.isOnline()) Messages.red(p, "Stargate teleport failed safely.");
+                        }
+                    });
+                } catch (RuntimeException failure) {
+                    REQUESTS.settle(request);
+                    logger.log(java.util.logging.Level.WARNING, "Stargate continuation could not be scheduled", failure);
+                }
+            });
+        } catch (RuntimeException failure) {
+            if (!cooldownScheduled) REQUESTS.cooldownElapsed(request);
+            REQUESTS.settle(request);
+            logger.log(java.util.logging.Level.WARNING, "Stargate chunk submission failed safely", failure);
+            if (p.isOnline()) Messages.red(p, "The destination Stargate chunk could not be loaded safely.");
+        }
     }
 
-    private static void completeTeleport(@Nonnull Player p, @Nonnull Location dest, String destinationAddress) {
+    private static CompletableFuture<Boolean> completeTeleport(@Nonnull Player p, @Nonnull Location dest, String destinationAddress) {
         if (!p.isOnline()) {
-            return;
+            return CompletableFuture.completedFuture(false);
         }
 
         Block controller = dest.getBlock();
@@ -372,20 +411,16 @@ public final class StargateController extends SlimefunItem implements Listener {
                 StargateRegistry.unregister(destinationAddress);
             }
             sendValidationFailure(p, result);
-            return;
+            return CompletableFuture.completedFuture(false);
         }
 
         AlienWorld world = Galactifun.worldManager().getAlienWorld(destBlock.getWorld());
-        if (world != null) {
-            TeleportAccess.grant(p);
-        }
-
-        p.teleportAsync(destBlock.getLocation().add(0.5, 0, 0.5)).whenComplete((success, throwable) -> {
-            if (world != null) {
-                TeleportAccess.revoke(p);
-            }
+        return TeleportAccess.teleport(p, destBlock.getLocation().add(0.5, 0, 0.5),
+                world != null, p::teleportAsync).whenComplete((success, throwable) -> {
             if (throwable != null || !Boolean.TRUE.equals(success)) {
-                Scheduler.run(() -> Messages.red(p, "Stargate teleport failed safely."));
+                Scheduler.run(() -> {
+                    if (p.isOnline()) Messages.red(p, "Stargate teleport failed safely.");
+                });
             }
         });
     }

@@ -6,6 +6,7 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.block.Biome;
 import org.bukkit.generator.BiomeProvider;
 import org.bukkit.generator.ChunkGenerator;
@@ -49,6 +50,22 @@ public abstract class SimpleAlienWorld extends AlienWorld {
     public SimpleAlienWorld(String name, PlanetaryType type, Orbit orbit, PlanetaryObject orbiting, ItemStack baseItem,
                             DayCycle dayCycle, Atmosphere atmosphere, Gravity gravity) {
         super(name, type, orbit, orbiting, baseItem, dayCycle, atmosphere, gravity);
+    }
+
+    /**
+     * Even a saved world can finish loading without generating a new chunk. Initialize its
+     * seed-dependent state while the addon classloader is still open rather than leaving the
+     * first terrain worker to resolve crater settings during server shutdown. The existing
+     * synchronized initializer also handles worlds that generate chunks during createWorld().
+     */
+    @Nullable
+    @Override
+    protected World loadWorld() {
+        World loaded = super.loadWorld();
+        if (loaded != null) {
+            initGeneration(loaded);
+        }
+        return loaded;
     }
 
     @Override
