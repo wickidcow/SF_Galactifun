@@ -31,6 +31,7 @@ public final class RocketRecoveryJournal {
     private static final int MAX_IMAGE = 16 * 1024 * 1024;
     private static final int MAX_RECORD = MAX_IMAGE + 256;
     private static final int DIGEST_SIZE = 32;
+    private static final int OVERFLOW_MAGIC = 0x47464f31;
     private final Path directory;
     private final Object directoryKey;
 
@@ -104,6 +105,12 @@ public final class RocketRecoveryJournal {
             Optional<Outcome> outcome = readOutcome(receipt);
             recognized.add(name);
             if (outcome.isPresent()) recognized.add(outcomePath(receipt).getFileName().toString());
+            for (OverflowEvidence evidence : inspectOverflow(receipt, names)) {
+                recognized.add(overflowPath(receipt, evidence.index(), false).getFileName().toString());
+                if (evidence.admitted()) {
+                    recognized.add(overflowPath(receipt, evidence.index(), true).getFileName().toString());
+                }
+            }
             summaries.add(new PendingSummary(source, receipt.destination(), receipt.attempt(), outcome));
         }
         if (!recognized.equals(names) || !names.equals(entryNames())) {
@@ -222,6 +229,149 @@ public final class RocketRecoveryJournal {
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Unknown recovery outcome", invalid);
         }
+    }
+
+    /**
+     * A forced pre-spawn identity is not proof of admission. Even an admitted identity
+     * does not prove the item is still present or was saved. Neither permits replay.
+     */
+    public record OverflowEvidence(int index, UUID world, UUID entity, boolean admitted) {}
+
+    private Path overflowPath(Receipt receipt, int index, boolean admitted) {
+        return directory.resolve(overflowPrefix(receipt) + index + (admitted ? ".admitted" : ".intent"));
+    }
+
+    private static String overflowPrefix(Receipt receipt) {
+        return receipt.source().fileKey() + "_" + receipt.attempt() + "_overflow_";
+    }
+
+    private byte[] exactPrepared(Receipt receipt) throws IOException {
+        requireDirectory();
+        byte[] prepared = encode(receipt);
+        if (!Arrays.equals(prepared, readBounded(pending(receipt.source())))) {
+            throw new IOException("Overflow evidence does not bind the prepared attempt");
+        }
+        return prepared;
+    }
+
+    private static byte[] plannedOverflow(List<byte[]> planned, int index) throws IOException {
+        if (index < 0 || index >= planned.size()) throw new IOException("Invalid planned overflow index");
+        return planned.get(index);
+    }
+
+    private static byte[] overflowRecord(Receipt receipt, byte[] prepared, int index, UUID world,
+                                         UUID entity, byte[] planned, boolean admitted) throws IOException {
+        if (!receipt.destination().world().equals(world) || entity == null) {
+            throw new IOException("Invalid overflow entity identity");
+        }
+        try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
+            out.writeInt(OVERFLOW_MAGIC);
+            out.writeBoolean(admitted);
+            writeUuid(out, receipt.attempt());
+            out.writeInt(index);
+            writeUuid(out, world);
+            writeUuid(out, entity);
+            out.write(digest(prepared));
+            out.write(digest(planned));
+            out.flush();
+            return checked(buffer.toByteArray());
+        }
+    }
+
+    private OverflowEvidence readOverflowRecord(Receipt receipt, byte[] prepared, byte[] planned,
+                                               int index, boolean admitted) throws IOException {
+        byte[] body = verify(readBounded(overflowPath(receipt, index, admitted)));
+        try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
+            if (in.readInt() != OVERFLOW_MAGIC || in.readUnsignedByte() != (admitted ? 1 : 0)
+                    || !receipt.attempt().equals(readUuid(in)) || in.readInt() != index) {
+                throw new IOException("Invalid overflow receipt identity");
+            }
+            UUID world = readUuid(in);
+            UUID entity = readUuid(in);
+            if (!receipt.destination().world().equals(world) || in.available() != 2 * DIGEST_SIZE
+                    || !MessageDigest.isEqual(digest(prepared), in.readNBytes(DIGEST_SIZE))
+                    || !MessageDigest.isEqual(digest(planned), in.readNBytes(DIGEST_SIZE))) {
+                throw new IOException("Overflow receipt digest or world mismatch");
+            }
+            return new OverflowEvidence(index, world, entity, admitted);
+        }
+    }
+
+    /**
+     * Called by a future owner-thread pre-spawn callback, before native admission.
+     * The caller must serialize overflow operations for this attempt. Failure to force
+     * this receipt must abort admission; a partial receipt is intentionally not replaced.
+     */
+    public void recordOverflowIntent(Receipt receipt, int index, UUID world, UUID entity,
+                                     byte[] nativeItem) throws IOException {
+        byte[] prepared = exactPrepared(receipt);
+        byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
+        if (!Arrays.equals(planned, nativeItem)) throw new IOException("Overflow item differs from plan");
+        for (OverflowEvidence existing : readOverflowEvidence(receipt)) {
+            if (existing.index() != index && existing.entity().equals(entity)) {
+                throw new IOException("Overflow entity already assigned to another slot");
+            }
+        }
+        writeOnce(overflowPath(receipt, index, false),
+                overflowRecord(receipt, prepared, index, world, entity, planned, false));
+    }
+
+    /**
+     * Called only after the native spawn event and exact live item verification succeed.
+     * A missing, different or malformed intent cannot be promoted into admission.
+     */
+    public void recordOverflowAdmission(Receipt receipt, int index, UUID world, UUID entity,
+                                        byte[] nativeItem) throws IOException {
+        byte[] prepared = exactPrepared(receipt);
+        byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
+        if (!Arrays.equals(planned, nativeItem)) throw new IOException("Admitted overflow item differs from plan");
+        OverflowEvidence intent = readOverflowRecord(receipt, prepared, planned, index, false);
+        if (!intent.world().equals(world) || !intent.entity().equals(entity)) {
+            throw new IOException("Admitted overflow entity differs from intent");
+        }
+        writeOnce(overflowPath(receipt, index, true),
+                overflowRecord(receipt, prepared, index, world, entity, planned, true));
+    }
+
+    /** Read only while writes are quiescent. Missing admission remains uncertain. */
+    public List<OverflowEvidence> readOverflowEvidence(Receipt receipt) throws IOException {
+        exactPrepared(receipt);
+        Set<String> names = entryNames();
+        List<OverflowEvidence> evidence = inspectOverflow(receipt, names);
+        if (!names.equals(entryNames())) throw new IOException("Overflow evidence changed during inspection");
+        return evidence;
+    }
+
+    private List<OverflowEvidence> inspectOverflow(Receipt receipt, Set<String> names) throws IOException {
+        String prefix = overflowPrefix(receipt);
+        Set<String> related = new HashSet<>();
+        for (String name : names) if (name.startsWith(prefix)) related.add(name);
+        if (related.isEmpty()) return List.of();
+        byte[] prepared = exactPrepared(receipt);
+        List<byte[]> planned = RocketRecoveryImage.decode(receipt.image()).overflow();
+        Set<UUID> entities = new HashSet<>();
+        List<OverflowEvidence> result = new ArrayList<>();
+        for (int i = 0; i < planned.size(); i++) {
+            boolean intentExists = related.remove(overflowPath(receipt, i, false).getFileName().toString());
+            boolean admissionExists = related.remove(overflowPath(receipt, i, true).getFileName().toString());
+            if (!intentExists) {
+                if (admissionExists) throw new IOException("Orphaned overflow admission");
+                continue;
+            }
+            OverflowEvidence intent = readOverflowRecord(receipt, prepared, planned.get(i), i, false);
+            if (!entities.add(intent.entity())) throw new IOException("Duplicate overflow entity identity");
+            if (admissionExists) {
+                OverflowEvidence admission = readOverflowRecord(receipt, prepared, planned.get(i), i, true);
+                if (!intent.world().equals(admission.world()) || !intent.entity().equals(admission.entity())) {
+                    throw new IOException("Overflow admission differs from intent");
+                }
+                result.add(admission);
+            } else {
+                result.add(intent);
+            }
+        }
+        if (!related.isEmpty()) throw new IOException("Unknown or misnamed overflow receipt");
+        return List.copyOf(result);
     }
 
     private void writeOnce(Path path, byte[] bytes) throws IOException {

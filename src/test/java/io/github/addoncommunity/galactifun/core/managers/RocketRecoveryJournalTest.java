@@ -217,6 +217,70 @@ class RocketRecoveryJournalTest {
         }
     }
 
+    private Receipt overflowReceipt() throws IOException {
+        var slots = java.util.stream.IntStream.range(0, 9)
+                .mapToObj(i -> new RocketRecoveryImage.Slot(i, new byte[0])).toList();
+        byte[] image = RocketRecoveryImage.encode(new RocketRecoveryImage.Image(
+                bytes, bytes, bytes, java.util.List.of(), slots, slots,
+                java.util.List.of(new byte[] {7}, new byte[] {8})));
+        return new Receipt(source, destination, UUID.randomUUID(), image);
+    }
+
+    @Test
+    void overflowIntentAndAdmissionSurviveReopeningWithoutUnlocking() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var receipt = overflowReceipt();
+        var first = UUID.randomUUID();
+        var second = UUID.randomUUID();
+        journal.prepare(receipt);
+        assertThrows(IOException.class, () -> journal.recordOverflowAdmission(receipt, 0, destination.world(), first, new byte[] {7}));
+        assertThrows(IOException.class, () -> journal.recordOverflowIntent(receipt, 0, source.world(), first, new byte[] {7}));
+        assertThrows(IOException.class, () -> journal.recordOverflowIntent(receipt, 0, destination.world(), first, new byte[] {8}));
+        assertThrows(IOException.class, () -> journal.recordOverflowIntent(receipt, 2, destination.world(), first, new byte[] {7}));
+        journal.recordOverflowIntent(receipt, 0, destination.world(), first, new byte[] {7});
+        var reopened = new RocketRecoveryJournal(directory);
+        assertEquals(java.util.List.of(new RocketRecoveryJournal.OverflowEvidence(0, destination.world(), first, false)),
+                reopened.readOverflowEvidence(receipt));
+        assertThrows(FileAlreadyExistsException.class, () -> reopened.recordOverflowIntent(receipt, 0, destination.world(), second, new byte[] {7}));
+        assertThrows(IOException.class, () -> reopened.recordOverflowIntent(receipt, 1, destination.world(), first, new byte[] {8}));
+        assertThrows(IOException.class, () -> reopened.recordOverflowAdmission(receipt, 0, destination.world(), second, new byte[] {7}));
+        reopened.recordOverflowAdmission(receipt, 0, destination.world(), first, new byte[] {7});
+        assertThrows(FileAlreadyExistsException.class, () -> reopened.recordOverflowAdmission(receipt, 0, destination.world(), first, new byte[] {7}));
+        reopened.recordOverflowIntent(receipt, 1, destination.world(), second, new byte[] {8});
+        reopened.recordOutcome(receipt, Outcome.UNCERTAIN);
+        var restarted = new RocketRecoveryJournal(directory);
+        assertEquals(java.util.List.of(
+                new RocketRecoveryJournal.OverflowEvidence(0, destination.world(), first, true),
+                new RocketRecoveryJournal.OverflowEvidence(1, destination.world(), second, false)),
+                restarted.readOverflowEvidence(receipt));
+        assertEquals(1, restarted.inspectPending().size());
+        assertTrue(restarted.hasPending(source));
+    }
+
+    @Test
+    void corruptOrOrphanedOverflowEvidenceBlocksInspection() throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var receipt = overflowReceipt();
+        var entity = UUID.randomUUID();
+        journal.prepare(receipt);
+        journal.recordOverflowIntent(receipt, 0, destination.world(), entity, new byte[] {7});
+        journal.recordOverflowAdmission(receipt, 0, destination.world(), entity, new byte[] {7});
+        String prefix = source.world() + "_" + source.x() + "_" + source.y() + "_" + source.z()
+                + "_" + receipt.attempt() + "_overflow_";
+        Path intent = directory.resolve(prefix + "0.intent");
+        Path admission = directory.resolve(prefix + "0.admitted");
+        byte[] original = Files.readAllBytes(admission);
+        Files.write(admission, new byte[] {1});
+        assertThrows(IOException.class, journal::inspectPending);
+        Files.write(admission, original);
+        Files.copy(intent, directory.resolve(prefix + "01.intent"));
+        assertThrows(IOException.class, journal::inspectPending);
+        Files.delete(directory.resolve(prefix + "01.intent"));
+        Files.delete(intent);
+        assertThrows(IOException.class, journal::inspectPending);
+        assertTrue(journal.hasPending(source));
+    }
+
     private static boolean prepare(RocketRecoveryJournal journal, Receipt receipt, CountDownLatch gate) throws Exception {
         gate.await();
         try {

@@ -26,3 +26,7 @@ The private preparation probe captures GFB1 block identities (world UUID, signed
 ## Expanded native metadata capture
 
 The draft GFB2 block image replaces the earlier draft GFB1 format (not deployed). GFP1 records all 18 indexed non-cargo menu slots and physical pad TileState PDC when present. The landing extra contains a detached native BlockStateMeta chest item rather than flattening typed locks to strings. The native probe seeds a named, locked chest with typed PDC and a pad marker, checks detached lock/name/PDC and independently binds retained item bytes to the journal. These are test-only captures; full exact native lock-predicate and loot/refill-state fidelity, crash reconciliation, admitted entity UUIDs, and production integration remain gates. Existing deployed data is not migrated.
+
+## Overflow identity evidence (draft)
+
+GFO1 adds separate write-once intent and admission records for each planned overflow index, bound to the exact GFR1 digest, native planned item digest, attempt and destination world/entity UUID. The pre-spawn callback must force intent before native admission; a later exact live-item/event check may record admission. Neither is proof of persistence or pickup. Startup inspection rejects orphaned, corrupt, misnamed, duplicate-entity or mismatched receipts. The API requires serialized owner-thread operations and does not yet connect to the live DropPlan; no replay or automatic unlocking. Independent JVM and native crash boundaries for these records remain required.
