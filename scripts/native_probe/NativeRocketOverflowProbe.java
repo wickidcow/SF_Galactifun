@@ -473,7 +473,81 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             if (!(rejected.getCause() instanceof java.nio.file.FileAlreadyExistsException)) throw rejected;
         }
         if (!Arrays.equals(record, Files.readAllBytes(pending))) throw new AssertionError("Duplicate admission rewrote receipt");
+        // Exercise the journal against separate native items before the actual finishLaunch
+        // fault cases. This is disposable evidence, not a production transaction or save proof.
+        var intentWriter = journalType.getMethod("recordOverflowIntent", receiptType, int.class,
+                UUID.class, UUID.class, byte[].class);
+        var admissionWriter = journalType.getMethod("recordOverflowAdmission", receiptType, int.class,
+                UUID.class, UUID.class, byte[].class);
+        var observed = new ArrayList<Map<String, Object>>();
+        World nativeWorld = destination.getWorld();
+        for (int i = 0; i < 2; i++) {
+            final int overflowIndex = i;
+            final boolean cancel = i == 1;
+            ItemStack planned = overflow.get(i);
+            UUID[] entityId = {null};
+            ItemSpawnEvent[] eventSeen = {null};
+            Listener guard = new Listener() {
+                @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+                public void onSpawn(ItemSpawnEvent event) {
+                    if (event.getEntity().getUniqueId().equals(entityId[0])) {
+                        if (eventSeen[0] != null) throw new AssertionError("Duplicate journal spawn event");
+                        eventSeen[0] = event;
+                        if (cancel) event.setCancelled(true);
+                    }
+                }
+            };
+            Bukkit.getPluginManager().registerEvents(guard, this);
+            Item nativeItem = null;
+            try {
+                nativeItem = nativeWorld.dropItem(destination.getLocation().add(0.5, 2, 0.5), planned.clone(), item -> {
+                    if (entityId[0] != null || item.isValid()) throw new AssertionError("Expected pre-admission callback");
+                    entityId[0] = item.getUniqueId();
+                    try {
+                        intentWriter.invoke(reopened, receipt, overflowIndex, nativeWorld.getUID(),
+                                entityId[0], item.getItemStack().serializeAsBytes());
+                    } catch (ReflectiveOperationException failure) {
+                        throw new IllegalStateException("Could not force native overflow intent", failure);
+                    }
+                });
+                if (eventSeen[0] == null || !nativeItem.getUniqueId().equals(entityId[0])
+                        || eventSeen[0].isCancelled() != cancel) throw new AssertionError("Native journal event differs");
+                if (!cancel) {
+                    if (!nativeItem.isValid() || nativeItem.isDead() || nativeWorld.getEntity(entityId[0]) != nativeItem
+                            || !Arrays.equals(planned.serializeAsBytes(), nativeItem.getItemStack().serializeAsBytes())) {
+                        throw new AssertionError("Native journal admission differs");
+                    }
+                    admissionWriter.invoke(reopened, receipt, overflowIndex, nativeWorld.getUID(),
+                            entityId[0], nativeItem.getItemStack().serializeAsBytes());
+                } else if (nativeItem.isValid() || nativeWorld.getEntity(entityId[0]) != null) {
+                    throw new AssertionError("Canceled journal overflow was admitted");
+                }
+                observed.add(Map.of("index", i, "world", nativeWorld.getUID().toString(),
+                        "entity", entityId[0].toString(), "admitted", !cancel));
+            } finally {
+                HandlerList.unregisterAll(guard);
+                if (nativeItem != null && nativeItem.isValid()) nativeItem.remove();
+            }
+            if (nativeWorld.getEntity(entityId[0]) != null) throw new AssertionError("Disposable journal entity remains");
+        }
+        Object overflowReopened = journalType.getConstructor(Path.class).newInstance(directory);
+        List<?> evidence = (List<?>) journalType.getMethod("readOverflowEvidence", receiptType).invoke(overflowReopened, receipt);
+        if (evidence.size() != observed.size()) throw new AssertionError("Reopened overflow record count differs");
+        for (int i = 0; i < evidence.size(); i++) {
+            Object item = evidence.get(i);
+            var type = item.getClass();
+            if (!type.getMethod("index").invoke(item).equals(i)
+                    || !type.getMethod("world").invoke(item).toString().equals(observed.get(i).get("world"))
+                    || !type.getMethod("entity").invoke(item).toString().equals(observed.get(i).get("entity"))
+                    || !type.getMethod("admitted").invoke(item).equals(observed.get(i).get("admitted"))) {
+                throw new AssertionError("Reopened overflow identity differs");
+            }
+        }
+        journalType.getMethod("inspectPending").invoke(overflowReopened);
+        if (!(boolean) hasPending.invoke(overflowReopened, sourceSite))
+            throw new AssertionError("Overflow evidence unlocked source");
         Map<String, Object> result = new LinkedHashMap<>();
+        result.put("overflowEvidence", observed);
         result.put("bytes", bytes.length);
         result.put("cargoSlots", cargo.size());
         result.put("landingSlots", before.size());

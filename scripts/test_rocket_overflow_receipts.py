@@ -104,6 +104,20 @@ def controls(proof, log, evidence):
         row["recoveryCapture"]["landingStateItem"] = row["physicalFuelBefore"]["bytes"]
         target.write_text(json.dumps(row) + "\n")
         rejects("substituted native landing state", lambda: reader.review_fixed(temporary))
+        shutil.copyfile(proof / "success.json", target)
+        capture = originals["success"]["recoveryCapture"]
+        prefix = capture["journalFile"].removesuffix(".pending") + "_" + capture["attempt"] + "_overflow_"
+        admission = temporary / "native-recovery-evidence" / (prefix + "0.admitted")
+        original_admission = admission.read_bytes()
+        changed = bytearray(original_admission[:-32])
+        changed[41] ^= 1  # entity UUID starts after 4+1+16+4+16 bytes
+        admission.write_bytes(changed + hashlib.sha256(changed).digest())
+        rejects("overflow admission substituted entity with valid checksum", lambda: reader.review_fixed(temporary))
+        admission.write_bytes(original_admission)
+        canceled = temporary / "native-recovery-evidence" / (prefix + "1.admitted")
+        shutil.copyfile(admission, canceled)
+        rejects("canceled native overflow gains admission file", lambda: reader.review_fixed(temporary))
+        canceled.unlink()
 
     log_mutations = {
         "wrong declared transaction cause": full_log.replace(

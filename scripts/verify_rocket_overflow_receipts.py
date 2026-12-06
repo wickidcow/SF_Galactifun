@@ -296,6 +296,34 @@ def verify_recovery_record(root, row):
     require(all(blob() == item for item in leftovers) and stream.read(1) == b"",
             "Recovery overflow or trailing bytes differ")
     require(capture.get("cargoSlots") == 36 and capture.get("landingSlots") == 27, "Recovery capture dimensions differ")
+    observed = capture.get("overflowEvidence", [])
+    require(len(observed) == 2, "Missing native overflow identity witnesses")
+    prefix = filename.removesuffix(".pending") + "_" + capture["attempt"] + "_overflow_"
+    entity_ids = set()
+    for index, witness in enumerate(observed):
+        require(witness["index"] == index and witness["world"] == destination[0]
+                and witness["admitted"] is (index == 0), "Invalid native overflow witness")
+        require(witness["entity"] not in entity_ids, "Duplicate native overflow entity")
+        entity_ids.add(witness["entity"])
+        for admitted in (False, True):
+            evidence_path = path.parent / (prefix + str(index) + (".admitted" if admitted else ".intent"))
+            if admitted and index == 1:
+                require(not evidence_path.exists(), "Canceled overflow has admission record")
+                continue
+            require(evidence_path.is_file() and not evidence_path.is_symlink()
+                    and evidence_path.stat().st_size == 153, "Missing or malformed overflow evidence")
+            evidence = evidence_path.read_bytes()
+            require(hashlib.sha256(evidence[:-32]).digest() == evidence[-32:], "Overflow evidence checksum differs")
+            evidence_stream, read, number, _, _ = decoder(evidence[:-32])
+            require(number() == 0x47464f31 and read(1) == bytes([int(admitted)])
+                    and str(uuid.UUID(bytes=read(16))) == capture["attempt"] and number() == index,
+                    "Overflow evidence attempt or index differs")
+            require(str(uuid.UUID(bytes=read(16))) == witness["world"]
+                    and str(uuid.UUID(bytes=read(16))) == witness["entity"],
+                    "Overflow evidence native identity differs")
+            require(read(32) == hashlib.sha256(raw).digest()
+                    and read(32) == hashlib.sha256(leftovers[index]).digest()
+                    and evidence_stream.read(1) == b"", "Overflow evidence does not bind prepared item")
 
 
 def review_fixed(root):

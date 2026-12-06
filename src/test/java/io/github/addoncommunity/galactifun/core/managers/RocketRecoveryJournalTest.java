@@ -248,6 +248,7 @@ class RocketRecoveryJournalTest {
         assertThrows(FileAlreadyExistsException.class, () -> reopened.recordOverflowAdmission(receipt, 0, destination.world(), first, new byte[] {7}));
         reopened.recordOverflowIntent(receipt, 1, destination.world(), second, new byte[] {8});
         reopened.recordOutcome(receipt, Outcome.UNCERTAIN);
+        assertThrows(IOException.class, () -> reopened.recordOverflowAdmission(receipt, 1, destination.world(), second, new byte[] {8}));
         var restarted = new RocketRecoveryJournal(directory);
         assertEquals(java.util.List.of(
                 new RocketRecoveryJournal.OverflowEvidence(0, destination.world(), first, true),

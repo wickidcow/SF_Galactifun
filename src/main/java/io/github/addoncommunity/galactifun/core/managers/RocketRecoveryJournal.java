@@ -304,6 +304,7 @@ public final class RocketRecoveryJournal {
      */
     public void recordOverflowIntent(Receipt receipt, int index, UUID world, UUID entity,
                                      byte[] nativeItem) throws IOException {
+        if (readOutcome(receipt).isPresent()) throw new IOException("Overflow receipt follows terminal observed outcome");
         byte[] prepared = exactPrepared(receipt);
         byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
         if (!Arrays.equals(planned, nativeItem)) throw new IOException("Overflow item differs from plan");
@@ -322,6 +323,7 @@ public final class RocketRecoveryJournal {
      */
     public void recordOverflowAdmission(Receipt receipt, int index, UUID world, UUID entity,
                                         byte[] nativeItem) throws IOException {
+        if (readOutcome(receipt).isPresent()) throw new IOException("Overflow receipt follows terminal observed outcome");
         byte[] prepared = exactPrepared(receipt);
         byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
         if (!Arrays.equals(planned, nativeItem)) throw new IOException("Admitted overflow item differs from plan");
