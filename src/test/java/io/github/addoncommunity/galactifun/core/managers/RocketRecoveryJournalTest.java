@@ -426,6 +426,82 @@ class RocketRecoveryJournalTest {
         assertTrue(journal.hasPending(source));
     }
 
+
+    @Test
+    void concurrentInspectionAndFollowupWritesAcrossInstancesStayConsistent() throws Exception {
+        var writer = new RocketRecoveryJournal(directory);
+        var reader = new RocketRecoveryJournal(directory);
+        var receipt = projectedReceipt(32);
+        writer.prepare(receipt);
+        var gate = new CountDownLatch(1);
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var writes = executor.submit(() -> {
+                gate.await();
+                for (int i = 0; i < 32; i++) {
+                    var entity = UUID.randomUUID();
+                    writer.recordOverflowIntent(receipt, i, destination.world(), entity, new byte[] {7});
+                    writer.recordOverflowAdmission(receipt, i, destination.world(), entity, new byte[] {7});
+                }
+                writer.recordOutcome(receipt, Outcome.COMMITTED_IN_MEMORY);
+                return null;
+            });
+            var reads = executor.submit(() -> {
+                gate.await();
+                for (int i = 0; i < 64; i++) {
+                    assertEquals(1, reader.inspectPending().size());
+                    assertTrue(reader.isReserved(destination));
+                    var evidence = reader.readOverflowEvidence(receipt);
+                    assertTrue(evidence.size() <= 32);
+                    for (int index = 0; index < evidence.size(); index++) {
+                        assertEquals(index, evidence.get(index).index());
+                        if (index + 1 < evidence.size()) assertTrue(evidence.get(index).admitted());
+                    }
+                }
+                return null;
+            });
+            gate.countDown();
+            writes.get(60, TimeUnit.SECONDS);
+            reads.get(60, TimeUnit.SECONDS);
+        }
+        assertEquals(32, reader.readOverflowEvidence(receipt).size());
+        assertTrue(reader.readOverflowEvidence(receipt).stream().allMatch(RocketRecoveryJournal.OverflowEvidence::admitted));
+        assertEquals(Outcome.COMMITTED_IN_MEMORY, reader.readOutcome(receipt).orElseThrow());
+        assertThrows(IOException.class, () -> writer.recordOverflowIntent(receipt, 0, destination.world(),
+                UUID.randomUUID(), new byte[] {7}));
+    }
+
+    @Test
+    void largePreparedImageStillBindsEveryOverflowRecord() throws Exception {
+        var slots = java.util.stream.IntStream.range(0, 9)
+                .mapToObj(i -> new RocketRecoveryImage.Slot(i, new byte[0])).toList();
+        byte[] large = new byte[2 * 1024 * 1024];
+        large[large.length - 1] = 17;
+        var receipt = new Receipt(source, destination, UUID.randomUUID(), RocketRecoveryImage.encode(
+                new RocketRecoveryImage.Image(large, bytes, bytes, java.util.List.of(), slots, slots,
+                        java.util.List.of(new byte[] {7}, new byte[] {8}))));
+        var journal = new RocketRecoveryJournal(directory);
+        journal.prepare(receipt);
+        for (int i = 0; i < 2; i++) {
+            var entity = UUID.randomUUID();
+            byte[] item = {(byte) (7 + i)};
+            journal.recordOverflowIntent(receipt, i, destination.world(), entity, item);
+            journal.recordOverflowAdmission(receipt, i, destination.world(), entity, item);
+        }
+        assertEquals(2, journal.readOverflowEvidence(receipt).size());
+        assertEquals(1, journal.inspectPending().size());
+        byte[] original = Files.readAllBytes(pending(source));
+        byte[] changed = original.clone();
+        changed[changed.length - 33] ^= 1;
+        byte[] checksum = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(java.util.Arrays.copyOf(changed, changed.length - 32));
+        System.arraycopy(checksum, 0, changed, changed.length - 32, 32);
+        Files.write(pending(source), changed);
+        assertThrows(IOException.class, journal::inspectPending);
+        Files.write(pending(source), original);
+        assertEquals(2, journal.readOverflowEvidence(receipt).size());
+        assertEquals(1, journal.inspectPending().size());
+    }
+
     private static boolean prepare(RocketRecoveryJournal journal, Receipt receipt, CountDownLatch gate) throws Exception {
         gate.await();
         try {

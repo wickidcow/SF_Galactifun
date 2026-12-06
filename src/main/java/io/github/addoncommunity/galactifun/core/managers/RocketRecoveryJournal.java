@@ -38,8 +38,9 @@ public final class RocketRecoveryJournal {
     // Draft safety limits: refuse oversized recovery sets, never truncate or discard evidence.
     static final int MAX_INSPECTION_ENTRIES = 1024;
     static final long MAX_INSPECTION_BYTES = 128L * 1024 * 1024;
-    // One plugin classloader admits at most one new receipt at a time, even across journal instances.
-    private static final Object ADMISSION_LOCK = new Object();
+    // Serialize inspection and mutation across instances in one plugin classloader.
+    // No cross-process writer support; callers must not use this synchronous API on a live tick thread.
+    private static final Object JOURNAL_LOCK = new Object();
     private final Path directory;
     private final Object directoryKey;
 
@@ -98,12 +99,14 @@ public final class RocketRecoveryJournal {
     public record PendingSummary(Site source, Site destination, UUID attempt, Optional<Outcome> outcome) {}
 
     /**
-     * Read-only startup inventory of outstanding attempts. Call only while admissions and
-     * outcome writes are quiescent. An unreadable, unknown or orphan record fails the entire
+     * Read-only startup inventory of outstanding attempts. In-process writers are serialized
+     * with this inspection. An unreadable, unknown or orphan record fails the entire
      * inspection, never becoming an empty registry. An outcome never releases a reservation.
      */
     public List<PendingSummary> inspectPending() throws IOException {
-        return inspectIndex().summaries();
+        synchronized (JOURNAL_LOCK) {
+            return inspectIndex().summaries();
+        }
     }
 
     private record Inspection(List<PendingSummary> summaries, Set<Site> sites, Set<UUID> attempts,
@@ -194,13 +197,15 @@ public final class RocketRecoveryJournal {
 
     /** Even a truncated file or symlink is pending, never an absent reservation. */
     public boolean hasPending(Site source) throws IOException {
-        requireDirectory();
-        try {
-            Files.readAttributes(pending(source), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            return true;
-        } catch (NoSuchFileException missing) {
+        synchronized (JOURNAL_LOCK) {
             requireDirectory();
-            return false;
+            try {
+                Files.readAttributes(pending(source), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                return true;
+            } catch (NoSuchFileException missing) {
+                requireDirectory();
+                return false;
+            }
         }
     }
 
@@ -216,8 +221,10 @@ public final class RocketRecoveryJournal {
 
     /** Read-only, fail-closed check of source, physical pad and landing sites. Outcomes do not unlock. */
     public boolean isReserved(Site site) throws IOException {
-        Objects.requireNonNull(site);
-        return inspectIndex().sites().contains(site);
+        synchronized (JOURNAL_LOCK) {
+            Objects.requireNonNull(site);
+            return inspectIndex().sites().contains(site);
+        }
     }
 
     /**
@@ -227,7 +234,7 @@ public final class RocketRecoveryJournal {
      */
     public void prepare(Receipt receipt) throws IOException {
         Objects.requireNonNull(receipt);
-        synchronized (ADMISSION_LOCK) {
+        synchronized (JOURNAL_LOCK) {
             if (hasPending(receipt.source())) {
                 throw new java.nio.file.FileAlreadyExistsException(pending(receipt.source()).toString());
             }
@@ -251,40 +258,44 @@ public final class RocketRecoveryJournal {
     }
 
     public Receipt readPending(Site source) throws IOException {
-        requireDirectory();
-        byte[] bytes = readBounded(pending(source));
-        byte[] body = verify(bytes);
-        try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
-            if (in.readInt() != MAGIC) throw new IOException("Unknown recovery record");
-            Site storedSource = readSite(in);
-            Site destination = readSite(in);
-            UUID attempt = readUuid(in);
-            int length = in.readInt();
-            if (!source.equals(storedSource) || length <= 0 || length > MAX_IMAGE || length != in.available()) {
-                throw new IOException("Invalid recovery record identity or image length");
+        synchronized (JOURNAL_LOCK) {
+            requireDirectory();
+            byte[] bytes = readBounded(pending(source));
+            byte[] body = verify(bytes);
+            try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
+                if (in.readInt() != MAGIC) throw new IOException("Unknown recovery record");
+                Site storedSource = readSite(in);
+                Site destination = readSite(in);
+                UUID attempt = readUuid(in);
+                int length = in.readInt();
+                if (!source.equals(storedSource) || length <= 0 || length > MAX_IMAGE || length != in.available()) {
+                    throw new IOException("Invalid recovery record identity or image length");
+                }
+                return new Receipt(storedSource, destination, attempt, in.readNBytes(length));
             }
-            return new Receipt(storedSource, destination, attempt, in.readNBytes(length));
         }
     }
 
     /** Records a single observed result without clearing the pending receipt or permitting replay. */
     public void recordOutcome(Receipt expected, Outcome outcome) throws IOException {
-        requireDirectory();
-        Objects.requireNonNull(outcome);
-        byte[] prepared = encode(expected);
-        if (!Arrays.equals(prepared, readBounded(pending(expected.source())))) {
-            throw new IOException("Recovery receipt changed or belongs to another attempt");
+        synchronized (JOURNAL_LOCK) {
+            requireDirectory();
+            Objects.requireNonNull(outcome);
+            byte[] prepared = encode(expected);
+            if (!Arrays.equals(prepared, readBounded(pending(expected.source())))) {
+                throw new IOException("Recovery receipt changed or belongs to another attempt");
+            }
+            byte[] body;
+            try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
+                out.writeInt(MAGIC);
+                writeUuid(out, expected.attempt());
+                out.writeUTF(outcome.name());
+                out.write(digest(prepared));
+                out.flush();
+                body = buffer.toByteArray();
+            }
+            writeOnce(outcomePath(expected), checked(body));
         }
-        byte[] body;
-        try (var buffer = new ByteArrayOutputStream(); var out = new DataOutputStream(buffer)) {
-            out.writeInt(MAGIC);
-            writeUuid(out, expected.attempt());
-            out.writeUTF(outcome.name());
-            out.write(digest(prepared));
-            out.flush();
-            body = buffer.toByteArray();
-        }
-        writeOnce(outcomePath(expected), checked(body));
     }
 
     private Path outcomePath(Receipt receipt) {
@@ -293,30 +304,32 @@ public final class RocketRecoveryJournal {
 
     /** Read-only result inspection. Missing is distinct from corrupt, and never authorizes unlocking. */
     public Optional<Outcome> readOutcome(Receipt expected) throws IOException {
-        requireDirectory();
-        byte[] prepared = encode(expected);
-        if (!Arrays.equals(prepared, readBounded(pending(expected.source())))) {
-            throw new IOException("Recovery receipt changed or belongs to another attempt");
-        }
-        Path path = outcomePath(expected);
-        try {
-            Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        } catch (NoSuchFileException missing) {
+        synchronized (JOURNAL_LOCK) {
             requireDirectory();
-            return Optional.empty();
-        }
-        byte[] body = verify(readBounded(path));
-        try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
-            if (in.readInt() != MAGIC || !expected.attempt().equals(readUuid(in))) {
-                throw new IOException("Invalid recovery outcome identity");
+            byte[] prepared = encode(expected);
+            if (!Arrays.equals(prepared, readBounded(pending(expected.source())))) {
+                throw new IOException("Recovery receipt changed or belongs to another attempt");
             }
-            Outcome outcome = Outcome.valueOf(in.readUTF());
-            if (in.available() != DIGEST_SIZE || !MessageDigest.isEqual(digest(prepared), in.readNBytes(DIGEST_SIZE))) {
-                throw new IOException("Recovery outcome does not bind the prepared receipt");
+            Path path = outcomePath(expected);
+            try {
+                Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            } catch (NoSuchFileException missing) {
+                requireDirectory();
+                return Optional.empty();
             }
-            return Optional.of(outcome);
-        } catch (IllegalArgumentException invalid) {
-            throw new IOException("Unknown recovery outcome", invalid);
+            byte[] body = verify(readBounded(path));
+            try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
+                if (in.readInt() != MAGIC || !expected.attempt().equals(readUuid(in))) {
+                    throw new IOException("Invalid recovery outcome identity");
+                }
+                Outcome outcome = Outcome.valueOf(in.readUTF());
+                if (in.available() != DIGEST_SIZE || !MessageDigest.isEqual(digest(prepared), in.readNBytes(DIGEST_SIZE))) {
+                    throw new IOException("Recovery outcome does not bind the prepared receipt");
+                }
+                return Optional.of(outcome);
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Unknown recovery outcome", invalid);
+            }
         }
     }
 
@@ -348,7 +361,7 @@ public final class RocketRecoveryJournal {
         return planned.get(index);
     }
 
-    private static byte[] overflowRecord(Receipt receipt, byte[] prepared, int index, UUID world,
+    private static byte[] overflowRecord(Receipt receipt, byte[] preparedDigest, int index, UUID world,
                                          UUID entity, byte[] planned, boolean admitted) throws IOException {
         if (!receipt.destination().world().equals(world) || entity == null) {
             throw new IOException("Invalid overflow entity identity");
@@ -360,14 +373,14 @@ public final class RocketRecoveryJournal {
             out.writeInt(index);
             writeUuid(out, world);
             writeUuid(out, entity);
-            out.write(digest(prepared));
+            out.write(preparedDigest);
             out.write(digest(planned));
             out.flush();
             return checked(buffer.toByteArray());
         }
     }
 
-    private OverflowEvidence readOverflowRecord(Receipt receipt, byte[] prepared, byte[] planned,
+    private OverflowEvidence readOverflowRecord(Receipt receipt, byte[] preparedDigest, byte[] planned,
                                                int index, boolean admitted) throws IOException {
         byte[] body = verify(readBounded(overflowPath(receipt, index, admitted)));
         try (var in = new DataInputStream(new ByteArrayInputStream(body))) {
@@ -378,7 +391,7 @@ public final class RocketRecoveryJournal {
             UUID world = readUuid(in);
             UUID entity = readUuid(in);
             if (!receipt.destination().world().equals(world) || in.available() != 2 * DIGEST_SIZE
-                    || !MessageDigest.isEqual(digest(prepared), in.readNBytes(DIGEST_SIZE))
+                    || !MessageDigest.isEqual(preparedDigest, in.readNBytes(DIGEST_SIZE))
                     || !MessageDigest.isEqual(digest(planned), in.readNBytes(DIGEST_SIZE))) {
                 throw new IOException("Overflow receipt digest or world mismatch");
             }
@@ -388,22 +401,24 @@ public final class RocketRecoveryJournal {
 
     /**
      * Called by a future owner-thread pre-spawn callback, before native admission.
-     * The caller must serialize overflow operations for this attempt. Failure to force
+     * The journal serializes evidence writes and inspections within its classloader. Failure to force
      * this receipt must abort admission; a partial receipt is intentionally not replaced.
      */
     public void recordOverflowIntent(Receipt receipt, int index, UUID world, UUID entity,
                                      byte[] nativeItem) throws IOException {
-        if (readOutcome(receipt).isPresent()) throw new IOException("Overflow receipt follows terminal observed outcome");
-        byte[] prepared = exactPrepared(receipt);
-        byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
-        if (!Arrays.equals(planned, nativeItem)) throw new IOException("Overflow item differs from plan");
-        for (OverflowEvidence existing : readOverflowEvidence(receipt)) {
-            if (existing.index() != index && existing.entity().equals(entity)) {
-                throw new IOException("Overflow entity already assigned to another slot");
+        synchronized (JOURNAL_LOCK) {
+            if (readOutcome(receipt).isPresent()) throw new IOException("Overflow receipt follows terminal observed outcome");
+            byte[] prepared = exactPrepared(receipt);
+            byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
+            if (!Arrays.equals(planned, nativeItem)) throw new IOException("Overflow item differs from plan");
+            for (OverflowEvidence existing : readOverflowEvidence(receipt)) {
+                if (existing.index() != index && existing.entity().equals(entity)) {
+                    throw new IOException("Overflow entity already assigned to another slot");
+                }
             }
+            writeOnce(overflowPath(receipt, index, false),
+                    overflowRecord(receipt, digest(prepared), index, world, entity, planned, false));
         }
-        writeOnce(overflowPath(receipt, index, false),
-                overflowRecord(receipt, prepared, index, world, entity, planned, false));
     }
 
     /**
@@ -412,25 +427,29 @@ public final class RocketRecoveryJournal {
      */
     public void recordOverflowAdmission(Receipt receipt, int index, UUID world, UUID entity,
                                         byte[] nativeItem) throws IOException {
-        if (readOutcome(receipt).isPresent()) throw new IOException("Overflow receipt follows terminal observed outcome");
-        byte[] prepared = exactPrepared(receipt);
-        byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
-        if (!Arrays.equals(planned, nativeItem)) throw new IOException("Admitted overflow item differs from plan");
-        OverflowEvidence intent = readOverflowRecord(receipt, prepared, planned, index, false);
-        if (!intent.world().equals(world) || !intent.entity().equals(entity)) {
-            throw new IOException("Admitted overflow entity differs from intent");
+        synchronized (JOURNAL_LOCK) {
+            if (readOutcome(receipt).isPresent()) throw new IOException("Overflow receipt follows terminal observed outcome");
+            byte[] prepared = exactPrepared(receipt);
+            byte[] planned = plannedOverflow(RocketRecoveryImage.decode(receipt.image()).overflow(), index);
+            if (!Arrays.equals(planned, nativeItem)) throw new IOException("Admitted overflow item differs from plan");
+            OverflowEvidence intent = readOverflowRecord(receipt, digest(prepared), planned, index, false);
+            if (!intent.world().equals(world) || !intent.entity().equals(entity)) {
+                throw new IOException("Admitted overflow entity differs from intent");
+            }
+            writeOnce(overflowPath(receipt, index, true),
+                    overflowRecord(receipt, digest(prepared), index, world, entity, planned, true));
         }
-        writeOnce(overflowPath(receipt, index, true),
-                overflowRecord(receipt, prepared, index, world, entity, planned, true));
     }
 
-    /** Read only while writes are quiescent. Missing admission remains uncertain. */
+    /** Read-only consistent in-process inspection. Missing admission remains uncertain. */
     public List<OverflowEvidence> readOverflowEvidence(Receipt receipt) throws IOException {
-        exactPrepared(receipt);
-        Set<String> names = entryNames();
-        List<OverflowEvidence> evidence = inspectOverflow(receipt, names);
-        if (!names.equals(entryNames())) throw new IOException("Overflow evidence changed during inspection");
-        return evidence;
+        synchronized (JOURNAL_LOCK) {
+            exactPrepared(receipt);
+            Set<String> names = entryNames();
+            List<OverflowEvidence> evidence = inspectOverflow(receipt, names);
+            if (!names.equals(entryNames())) throw new IOException("Overflow evidence changed during inspection");
+            return evidence;
+        }
     }
 
     private List<OverflowEvidence> inspectOverflow(Receipt receipt, Set<String> names) throws IOException {
@@ -438,7 +457,7 @@ public final class RocketRecoveryJournal {
         Set<String> related = new HashSet<>();
         for (String name : names) if (name.startsWith(prefix)) related.add(name);
         if (related.isEmpty()) return List.of();
-        byte[] prepared = exactPrepared(receipt);
+        byte[] preparedDigest = digest(exactPrepared(receipt));
         List<byte[]> planned = RocketRecoveryImage.decode(receipt.image()).overflow();
         Set<UUID> entities = new HashSet<>();
         List<OverflowEvidence> result = new ArrayList<>();
@@ -449,10 +468,10 @@ public final class RocketRecoveryJournal {
                 if (admissionExists) throw new IOException("Orphaned overflow admission");
                 continue;
             }
-            OverflowEvidence intent = readOverflowRecord(receipt, prepared, planned.get(i), i, false);
+            OverflowEvidence intent = readOverflowRecord(receipt, preparedDigest, planned.get(i), i, false);
             if (!entities.add(intent.entity())) throw new IOException("Duplicate overflow entity identity");
             if (admissionExists) {
-                OverflowEvidence admission = readOverflowRecord(receipt, prepared, planned.get(i), i, true);
+                OverflowEvidence admission = readOverflowRecord(receipt, preparedDigest, planned.get(i), i, true);
                 if (!intent.world().equals(admission.world()) || !intent.entity().equals(admission.entity())) {
                     throw new IOException("Overflow admission differs from intent");
                 }
