@@ -72,6 +72,7 @@ def controls(proof, log, evidence):
     ]
     with tempfile.TemporaryDirectory(prefix="galactifun-overflow-reader-controls-") as folder:
         temporary = Path(folder)
+        shutil.copytree(proof / "native-recovery-evidence", temporary / "native-recovery-evidence")
         for name in reader.FIXED_CASES:
             shutil.copyfile(proof / (name + ".json"), temporary / (name + ".json"))
         for label, name, mutate in mutations:
@@ -81,6 +82,20 @@ def controls(proof, log, evidence):
             target.write_text(json.dumps(row) + "\n")
             rejects(label, lambda: reader.review_fixed(temporary))
             shutil.copyfile(proof / (name + ".json"), target)
+
+        row = copy.deepcopy(originals["success"])
+        target = temporary / "success.json"
+        record = temporary / "native-recovery-evidence" / row["recoveryCapture"]["journalFile"]
+        original = record.read_bytes()
+        record.write_bytes(original[:-1])
+        row["recoveryCapture"]["journalSha256"] = digest(record)
+        target.write_text(json.dumps(row) + "\n")
+        rejects("truncated durable native journal with matching outer hash", lambda: reader.review_fixed(temporary))
+        record.write_bytes(original)
+        row = copy.deepcopy(originals["success"])
+        row["recoveryCapture"]["attempt"] = "00000000-0000-0000-0000-000000000000"
+        target.write_text(json.dumps(row) + "\n")
+        rejects("wrong durable recovery attempt", lambda: reader.review_fixed(temporary))
 
     log_mutations = {
         "wrong declared transaction cause": full_log.replace(

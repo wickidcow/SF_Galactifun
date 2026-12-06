@@ -4,6 +4,8 @@ import base64
 import collections
 import copy
 import gzip
+import hashlib
+import uuid
 import io
 import json
 from pathlib import Path
@@ -191,12 +193,101 @@ def categories(counter, row):
             "rocket": counter[rocket], "total": sum(counter.values())}
 
 
+def verify_recovery_record(root, row):
+    """Read the actual forced GFR1 receipt, independently of the Java recovery codec."""
+    capture = row.get("recoveryCapture", {})
+    require(capture.get("verified") is True and capture.get("journalReopened") is True,
+            "Missing native recovery journal verification")
+    filename = capture.get("journalFile", "")
+    require(isinstance(filename, str) and Path(filename).name == filename and filename.endswith(".pending"),
+            "Invalid recovery receipt filename")
+    path = root / "native-recovery-evidence" / filename
+    require(path.is_file() and not path.is_symlink() and 32 < path.stat().st_size <= 16 * 1024 * 1024 + 256,
+            "Missing or oversized native recovery receipt")
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == capture.get("journalSha256"), "Recovery receipt digest differs")
+    body = raw[:-32]
+    require(hashlib.sha256(body).digest() == raw[-32:], "Recovery receipt checksum differs")
+
+    def decoder(data):
+        stream = io.BytesIO(data)
+        def take(length):
+            require(0 <= length <= len(data) - stream.tell(), "Invalid recovery image length")
+            return stream.read(length)
+        def integer():
+            return struct.unpack(">i", take(4))[0]
+        def blob():
+            return take(integer())
+        def site():
+            return (str(uuid.UUID(bytes=take(16))), integer(), integer(), integer())
+        return stream, take, integer, blob, site
+
+    stream, take, integer, blob, site = decoder(body)
+    require(integer() == 0x47465231, "Wrong recovery journal version")
+    source, destination = site(), site()
+    require(str(uuid.UUID(bytes=take(16))) == capture.get("attempt"), "Recovery attempt differs")
+    image = blob()
+    require(stream.read(1) == b"" and len(image) == capture.get("bytes")
+            and hashlib.sha256(image).hexdigest() == capture.get("sha256"), "Recovery image differs")
+    require(filename == "_".join(map(str, source)) + ".pending", "Recovery source filename differs")
+    stream, take, integer, blob, site = decoder(image)
+    require(integer() == 0x47464931, "Wrong recovery image version")
+    block_images = [blob(), blob(), blob()]
+
+    def block_image(data):
+        block_stream, _, number, value, location = decoder(data)
+        require(number() == 0x47464231, "Wrong recovery block version")
+        position = location()
+        block = value().decode("utf-8")
+        identity = value().decode("utf-8")
+        count = number()
+        require(0 <= count <= 65536, "Invalid recovery SF data count")
+        entries = {}
+        for _ in range(count):
+            key, val = value().decode("utf-8"), value().decode("utf-8")
+            require(key not in entries, "Duplicate recovery SF data key")
+            entries[key] = val
+        pdc, extra = value(), value()
+        require(block_stream.read(1) == b"", "Trailing recovery block bytes")
+        return position, block, identity, entries, pdc, extra
+
+    s, p, d = map(block_image, block_images)
+    require(s[0] == source and d[0] == destination and p[0] == (source[0], source[1], source[2] - 1, source[3]),
+            "Recovery block locations differ")
+    require(s[1] == row["sourceBlockDataBefore"] and s[3] == row["sourceDataBefore"]
+            and s[4] == base64.b64decode(row["skullPdcBefore"], validate=True)
+            and s[5] == base64.b64decode(row["skullProfileBefore"]["bytes"], validate=True),
+            "Recovery source image differs")
+    require(p[1].split("[")[0] == "minecraft:" + row["padTypeBefore"].lower()
+            and p[5] == base64.b64decode(row["physicalFuelBefore"]["bytes"], validate=True),
+            "Recovery pad fuel differs")
+    require(d[1].split("[")[0] == "minecraft:chest", "Recovery landing block differs")
+
+    def stacks(items):
+        return [b"" if item is None else base64.b64decode(item["bytes"], validate=True) for item in items]
+
+    def indexed(expected, count):
+        require(integer() == count == len(expected), "Recovery slot count differs")
+        for index, value in enumerate(stacks(expected)):
+            require(integer() == index and blob() == value, "Recovery indexed native item differs")
+
+    indexed(row["cargoBefore"], 36)
+    indexed(row["destinationBefore"], 27)
+    indexed(row["expectedDelivery"][:27], 27)
+    leftovers = stacks(row["expectedDelivery"][27:])
+    require(integer() == len(leftovers) == capture.get("overflow") == 11, "Recovery overflow count differs")
+    require(all(blob() == item for item in leftovers) and stream.read(1) == b"",
+            "Recovery overflow or trailing bytes differ")
+    require(capture.get("cargoSlots") == 36 and capture.get("landingSlots") == 27, "Recovery capture dimensions differ")
+
+
 def review_fixed(root):
     reports = []
     checked_images = 0
     for name, expected in FIXED_CASES.items():
         row = json.loads((root / (name + ".json")).read_text())
         checked_images += validate_images(row)
+        verify_recovery_record(root, row)
         require(row["case"] == name and row["ownerThread"] is True and row["invocationFailure"] is None,
                 name + ": fixture incomplete")
         require(row["cargoCapacity"] == 36 and row["destinationCapacity"] == 27, name + ": native dimensions differ")

@@ -393,9 +393,47 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         }
         if (!Arrays.equals(bytes, (byte[]) capture.invoke(null, rocket, destination, inventory, retained)))
             throw new AssertionError("Repeated read-only recovery capture changed");
+        // Use a disposable journal in the probe data folder, not the live addon directory.
+        Class<?> journalType = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryJournal");
+        Class<?> siteType = loader.loadClass(journalType.getName() + "$Site");
+        Class<?> receiptType = loader.loadClass(journalType.getName() + "$Receipt");
+        var siteConstructor = siteType.getConstructor(UUID.class, int.class, int.class, int.class);
+        Object sourceSite = siteConstructor.newInstance(rocket.getWorld().getUID(), rocket.getX(), rocket.getY(), rocket.getZ());
+        Object destinationSite = siteConstructor.newInstance(destination.getWorld().getUID(), destination.getX(), destination.getY(), destination.getZ());
+        UUID attemptId = UUID.randomUUID();
+        Object receipt = receiptType.getConstructor(siteType, siteType, UUID.class, byte[].class)
+                .newInstance(sourceSite, destinationSite, attemptId, bytes);
+        Path directory = getDataFolder().toPath().resolve("native-recovery-evidence");
+        Files.createDirectories(directory.getParent());
+        Object journal = journalType.getConstructor(Path.class).newInstance(directory);
+        var prepare = journalType.getMethod("prepare", receiptType);
+        var hasPending = journalType.getMethod("hasPending", siteType);
+        if ((boolean) hasPending.invoke(journal, sourceSite)) throw new AssertionError("Unexpected fixture reservation");
+        prepare.invoke(journal, receipt);
+        Object reopened = journalType.getConstructor(Path.class).newInstance(directory);
+        Object read = journalType.getMethod("readPending", siteType).invoke(reopened, sourceSite);
+        if (!(boolean) hasPending.invoke(reopened, sourceSite)
+                || !Arrays.equals(bytes, (byte[]) receiptType.getMethod("image").invoke(read))
+                || !sourceSite.equals(receiptType.getMethod("source").invoke(read))
+                || !destinationSite.equals(receiptType.getMethod("destination").invoke(read))
+                || !attemptId.equals(receiptType.getMethod("attempt").invoke(read))) {
+            throw new AssertionError("Reopened native journal differs");
+        }
+        Path pending = directory.resolve(rocket.getWorld().getUID() + "_" + rocket.getX() + "_" + rocket.getY() + "_" + rocket.getZ() + ".pending");
+        byte[] record = Files.readAllBytes(pending);
+        try {
+            prepare.invoke(reopened, receipt);
+            throw new AssertionError("Duplicate native journal admission succeeded");
+        } catch (java.lang.reflect.InvocationTargetException rejected) {
+            if (!(rejected.getCause() instanceof java.nio.file.FileAlreadyExistsException)) throw rejected;
+        }
+        if (!Arrays.equals(record, Files.readAllBytes(pending))) throw new AssertionError("Duplicate admission rewrote receipt");
         return Map.of("bytes", bytes.length, "cargoSlots", cargo.size(), "landingSlots", before.size(),
                 "overflow", overflow.size(), "verified", true,
-                "sha256", java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
+                "sha256", java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)),
+                "journalFile", pending.getFileName().toString(), "journalSha256",
+                java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(record)),
+                "attempt", attemptId.toString(), "journalReopened", true);
     }
 
     private static void verifyRecoverySlot(Object slot, int index, ItemStack expected) throws Exception {

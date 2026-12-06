@@ -143,21 +143,14 @@ public final class RocketCargoTransfer {
         delivery.addAll(cargo.items());
         LandingPlan landing = new LandingPlan(destination, delivery, landingBlock);
         Block pad = rocket.getRelative(BlockFace.DOWN);
-        var padData = SFStorage.data(pad.getLocation());
-        var menu = SFStorage.menu(pad);
-        if (padData == null || menu == null || !(landingBlock.getState() instanceof Chest chest)) {
-            throw new IllegalStateException("Recovery capture requires attached pad and chest");
-        }
         ItemStack visual = new ItemStack(source.skull.getType());
         if (source.skull.getProfile() != null) {
             visual.setData(DataComponentTypes.PROFILE, source.skull.getProfile());
         }
         byte[] sourceImage = blockImage(rocket, source.id, source.data,
                 source.skull.getPersistentDataContainer().serializeToBytes(), itemBytes(visual));
-        byte[] padImage = blockImage(pad, padData.getSfId(), padData.getAllData(),
-                new byte[0], itemBytes(menu.getItemInSlot(49)));
-        byte[] landingImage = blockImage(landingBlock, "", Map.of(),
-                chest.getPersistentDataContainer().serializeToBytes(), new byte[0]);
+        byte[] padImage = capturePadImage(pad);
+        byte[] landingImage = captureLandingImage(landingBlock);
         var image = new RocketRecoveryImage.Image(sourceImage, padImage, landingImage, cargo.recoverySlots(),
                 indexed(landing.before), indexed(landing.after),
                 landing.leftovers.stream().map(RocketCargoTransfer::itemBytes).toList());
@@ -169,7 +162,28 @@ public final class RocketCargoTransfer {
                 throw new IllegalStateException("Landing changed during recovery capture");
             }
         }
+        // Cargo attachment alone does not verify the non-cargo fuel slot or block metadata.
+        // Never accept a mixed before-image if a native reader changes those during capture.
+        if (!Arrays.equals(padImage, capturePadImage(pad))
+                || !Arrays.equals(landingImage, captureLandingImage(landingBlock))) {
+            throw new IllegalStateException("Pad or landing metadata changed during recovery capture");
+        }
         return RocketRecoveryImage.encode(image);
+    }
+
+    private static byte[] capturePadImage(Block pad) throws IOException {
+        var data = SFStorage.data(pad.getLocation());
+        var menu = SFStorage.menu(pad);
+        if (data == null || menu == null) throw new IllegalStateException("Recovery capture requires attached pad");
+        return blockImage(pad, data.getSfId(), Map.copyOf(data.getAllData()),
+                new byte[0], itemBytes(menu.getItemInSlot(49)));
+    }
+
+    private static byte[] captureLandingImage(Block landing) throws IOException {
+        if (!(landing.getState() instanceof Chest chest) || !chest.isPlaced()) {
+            throw new IllegalStateException("Recovery capture requires attached chest");
+        }
+        return blockImage(landing, "", Map.of(), chest.getPersistentDataContainer().serializeToBytes(), new byte[0]);
     }
 
     private static byte[] blockImage(Block block, String id, Map<String, String> data,
