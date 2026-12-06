@@ -157,14 +157,30 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                             "source_replaced", "destination_slot_replaced", "destination_block_replaced",
                             "destination_chest_replaced", "pad_replaced", "cargo_replaced", "source_before",
                             "source_after", "source_data_after", "fresh_wrapper");
-            int index = 0;
-            for (String name : cases) runCase(addon, world, name,
-                    name.equals("cancel_later") ? 2 : name.equals("cancel_first") || name.equals("late_uncancel") ? 1 : 0, index++);
+            List<String> scheduled = new ArrayList<>(cases);
             if (!System.getProperty("galactifun.overflow.mode", "fixed").equals("baseline")) {
-                runCase(addon, world, "journal_success", 0, index++);
-                runCase(addon, world, "journal_cancel", 2, index++);
+                scheduled.addAll(List.of("journal_success", "journal_cancel", "journal_outcome_conflict"));
             }
-            getLogger().info("NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=" + cases.size() + " actualFinishLaunch=true");
+            runNextCase(addon, world, List.copyOf(scheduled), cases.size(), 0);
+        } catch (Throwable failure) {
+            getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
+        }
+    }
+
+    // Keep each fixture transaction on the owner thread, but allow real server ticks
+    // between independent cases. Do not suppress watchdogs or relax complete-log checks.
+    private void runNextCase(Plugin addon, World world, List<String> cases, int productionCount, int index) {
+        try {
+            if (!Bukkit.isPrimaryThread()) throw new AssertionError("Native owner thread required");
+            if (index == cases.size()) {
+                getLogger().info("NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=" + productionCount + " actualFinishLaunch=true");
+                return;
+            }
+            String name = cases.get(index);
+            runCase(addon, world, name,
+                    name.equals("cancel_later") || name.equals("journal_cancel") ? 2
+                            : name.equals("cancel_first") || name.equals("late_uncancel") ? 1 : 0, index);
+            Bukkit.getScheduler().runTask(this, () -> runNextCase(addon, world, cases, productionCount, index + 1));
         } catch (Throwable failure) {
             getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
         }
@@ -386,19 +402,44 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         events.clear();
         seenEntities.clear();
         spawnEvents.clear();
+        boolean outcomeConflict = name.equals("journal_outcome_conflict");
+        Path[] conflictingRecord = {null};
+        Block source = rocket;
+        if (outcomeConflict) {
+            // Inject an exclusive-create collision AFTER all overflow admission records
+            // but BEFORE the terminal outcome. Keep the physical source operation real.
+            source = (Block) Proxy.newProxyInstance(Block.class.getClassLoader(), new Class<?>[] {Block.class}, (proxy, method, arguments) -> {
+                if (method.getName().equals("setType") && arguments[0] == Material.AIR && conflictingRecord[0] == null) {
+                    Object pending = journalType.getMethod("readPending", siteType).invoke(journal, site);
+                    UUID attempt = (UUID) receiptType.getMethod("attempt").invoke(pending);
+                    String prefix = rocket.getWorld().getUID() + "_" + rocket.getX() + "_" + rocket.getY() + "_" + rocket.getZ();
+                    conflictingRecord[0] = Files.createFile(directory.resolve(prefix + "_" + attempt + ".outcome"));
+                }
+                try { return method.invoke(rocket, arguments); }
+                catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+            });
+        }
         try {
             try {
-                transfer.invoke(null, rocket, destination, inventory, delivery.subList(0, 2), journal);
-                if (cancelled != 0) throw new AssertionError("Canceled journaled transfer committed");
+                transfer.invoke(null, source, destination, inventory, delivery.subList(0, 2), journal);
+                if (cancelled != 0 || outcomeConflict) throw new AssertionError("Expected journaled transfer failure not observed");
             } catch (java.lang.reflect.InvocationTargetException failure) {
-                if (cancelled == 0 || !failure.getCause().getClass().getName().endsWith("$TransferException")
-                        || !(boolean) failure.getCause().getClass().getMethod("rollbackComplete").invoke(failure.getCause())) throw failure;
+                if ((cancelled == 0 && !outcomeConflict) || !failure.getCause().getClass().getName().endsWith("$TransferException")
+                        || (boolean) failure.getCause().getClass().getMethod("rollbackComplete").invoke(failure.getCause()) != !outcomeConflict) throw failure;
+                if (outcomeConflict && !(failure.getCause().getCause() instanceof java.io.UncheckedIOException))
+                    throw new AssertionError("Outcome collision did not cause the expected journal write failure", failure);
             }
             Object reopened = journalType.getConstructor(Path.class).newInstance(directory);
             Object receipt = journalType.getMethod("readPending", siteType).invoke(reopened, site);
-            var outcome = (java.util.Optional<?>) journalType.getMethod("readOutcome", receiptType).invoke(reopened, receipt);
-            String expectedOutcome = cancelled == 0 ? "COMMITTED_IN_MEMORY" : "ROLLED_BACK_IN_MEMORY";
-            if (!outcome.orElseThrow().toString().equals(expectedOutcome)) throw new AssertionError("Journal outcome differs");
+            String expectedOutcome = outcomeConflict ? "UNREADABLE_OUTCOME" : cancelled == 0 ? "COMMITTED_IN_MEMORY" : "ROLLED_BACK_IN_MEMORY";
+            if (outcomeConflict) {
+                if (conflictingRecord[0] == null || Files.size(conflictingRecord[0]) != 0)
+                    throw new AssertionError("Conflicting outcome was replaced");
+                expectJournalIoFailure(journalType.getMethod("readOutcome", receiptType), reopened, receipt);
+            } else {
+                var outcome = (java.util.Optional<?>) journalType.getMethod("readOutcome", receiptType).invoke(reopened, receipt);
+                if (!outcome.orElseThrow().toString().equals(expectedOutcome)) throw new AssertionError("Journal outcome differs");
+            }
             List<?> evidence = (List<?>) journalType.getMethod("readOverflowEvidence", receiptType).invoke(reopened, receipt);
             int expected = cancelled == 0 ? delivery.size() - inventory.getSize() : cancelled;
             if (evidence.size() != expected || spawnEvents.size() != expected) throw new AssertionError("Journal overflow evidence count differs");
@@ -410,6 +451,10 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                     throw new AssertionError("Journal evidence did not bind actual native spawn");
                 if (cancelled != 0 && rocket.getWorld().getEntity(event.getEntity().getUniqueId()) != null)
                     throw new AssertionError("Rollback retained overflow entity");
+                if (cancelled == 0 && (rocket.getWorld().getEntity(event.getEntity().getUniqueId()) == null
+                        || !event.getEntity().isValid()
+                        || !Arrays.equals(delivery.get(inventory.getSize() + i).serializeAsBytes(), event.getEntity().getItemStack().serializeAsBytes())))
+                    throw new AssertionError("Committed overflow entity missing or changed");
             }
             if (!foreign.isValid() || !Arrays.equals(fuelBefore, menu.getItemInSlot(49).serializeAsBytes()))
                 throw new AssertionError("Foreign entity or fuel changed");
@@ -442,11 +487,23 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                     if (!Arrays.equals(cargo.get(i).serializeAsBytes(), menu.getItemInSlot(i).serializeAsBytes()))
                         throw new AssertionError("Duplicate journal mutated cargo");
             }
-            journalType.getMethod("inspectPending").invoke(reopened);
+            if (outcomeConflict) expectJournalIoFailure(journalType.getMethod("inspectPending"), reopened);
+            else journalType.getMethod("inspectPending").invoke(reopened);
+            if (!(boolean) journalType.getMethod("hasPending", siteType).invoke(reopened, site))
+                throw new AssertionError("Journaled transfer lost pending reservation");
             write(name + ".json", Map.of("outcome", expectedOutcome, "overflow", expected, "pending", true, "verified", true));
             getLogger().info("NATIVE_JOURNALED_TRANSFER_VERIFIED " + name);
         } finally {
             activeCase = null;
+        }
+    }
+
+    private static void expectJournalIoFailure(java.lang.reflect.Method method, Object receiver, Object... args) throws Exception {
+        try {
+            method.invoke(receiver, args);
+            throw new AssertionError("Corrupt outcome was accepted: " + method.getName());
+        } catch (java.lang.reflect.InvocationTargetException failure) {
+            if (!(failure.getCause() instanceof java.io.IOException)) throw failure;
         }
     }
 
