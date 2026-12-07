@@ -190,7 +190,9 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Native replaced-source cargo/release witness failed on cycle {cycle}")
     if output.count("NATIVE_ROCKET_RESTORATION_CONFLICT_PASS cargoDebitRetained=true returnedImagePreserved=true releaseDenied=true") != 1:
         raise RuntimeError(f"Native stale delivery conflict witness failed on cycle {cycle}")
-    if output.count("NATIVE_ROCKET_DESTINATION_RESTART_PASS ") != (9 if cycle == 2 else 0):
+    if output.count("NATIVE_ROCKET_FOREIGN_RESTORE_DATA_PASS metadataPreserved=true cargoDebitRetained=true releaseDenied=true") != 1:
+        raise RuntimeError(f"Native foreign source restoration witness failed on cycle {cycle}")
+    if output.count("NATIVE_ROCKET_DESTINATION_RESTART_PASS ") != (10 if cycle == 2 else 0):
         raise RuntimeError(f"Native rocket destination restart witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_FOREIGN_DESTINATION_PASS laterSlotPreserved=true rollbackRefused=true") != 1:
         raise RuntimeError(f"Native foreign destination preservation failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))

@@ -649,12 +649,23 @@ public final class RocketCargoTransfer {
                                 actual.getPersistentDataContainer().serializeToBytes())) {
                     return false;
                 }
-                if (current == null) {
-                    SFStorage.create(block, id);
-                    for (var entry : data.entrySet()) SFStorage.setData(block, entry.getKey(), entry.getValue());
+                // Skull update and native state reads can invoke external callbacks. Do
+                // not recreate data using the ownership observation made before them.
+                var observed = SFStorage.data(block.getLocation());
+                if (observed != current) return false;
+                if (observed != null) return id.equals(observed.getSfId())
+                        && data.equals(observed.getAllData());
+                var created = SFStorage.createRecoveryData(block, id);
+                for (var entry : data.entrySet()) {
+                    if (SFStorage.data(block.getLocation()) != created || !id.equals(created.getSfId())) {
+                        return false;
+                    }
+                    String existing = created.getData(entry.getKey());
+                    if (existing != null && !existing.equals(entry.getValue())) return false;
+                    if (existing == null) created.setData(entry.getKey(), entry.getValue());
                 }
                 var restored = SFStorage.data(block.getLocation());
-                return restored != null && id.equals(restored.getSfId()) && data.equals(restored.getAllData());
+                return restored == created && id.equals(restored.getSfId()) && data.equals(restored.getAllData());
             } catch (RuntimeException | IOException rollbackFailure) {
                 failure.addSuppressed(rollbackFailure);
                 return false;

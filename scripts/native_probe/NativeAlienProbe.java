@@ -542,7 +542,7 @@ public final class NativeAlienProbe extends JavaPlugin {
         NamespacedKey skullKey = new NamespacedKey(this, "rocket_legacy_sentinel");
         int cycle = Integer.getInteger("galactifun.probe.cycle", 0);
         int index = 0;
-        for (String variant : List.of("insert_before", "insert_after", "source_before", "source_after", "success", "capacity", "source_replaced", "source_data_after", "source_restore_delivery_conflict")) {
+        for (String variant : List.of("insert_before", "insert_after", "source_before", "source_after", "success", "capacity", "source_replaced", "source_data_after", "source_restore_delivery_conflict", "source_restore_foreign_data")) {
             Location location = new Location(world, 512 + 16 * index++, Math.max(world.getMinHeight() + 8, 64),
                     32 + 32 * cycle);
             location.getChunk().addPluginChunkTicket(this);
@@ -558,6 +558,10 @@ public final class NativeAlienProbe extends JavaPlugin {
             sourceData.setData("fuelType", "HYDROGEN");
             sourceData.setData("unknown-owner-note", "preserve unknown data");
             java.util.Map<String, String> originalData = java.util.Map.copyOf(sourceData.getAllData());
+            var foreignData = new java.util.HashMap<>(originalData);
+            foreignData.put("unknown-owner-note", "foreign restoration owner");
+            foreignData.put("fuel", "3");
+            foreignData.put("foreign-extra", "must survive");
             var originalSkull = (org.bukkit.block.Skull) rocket.getState();
             originalSkull.getPersistentDataContainer().set(skullKey, PersistentDataType.STRING, "legacy cargo sentinel");
             if (!originalSkull.update()) throw new AssertionError("Could not seed rocket PDC");
@@ -575,7 +579,8 @@ public final class NativeAlienProbe extends JavaPlugin {
                 oldLocation.getChunk().addPluginChunkTicket(this);
                 controller.getChunkData(oldLocation.getChunk());
                 var oldPad = controller.getBlockData(oldLocation);
-                if (oldPad == null) throw new AssertionError("Transfer source pad missing after restart: " + variant);
+                if (oldPad == null || oldLocation.getBlock().getType() != padItem.getItem().getType())
+                    throw new AssertionError("Transfer source pad missing or replaced after restart: " + variant);
                 if (!oldPad.isDataLoaded()) controller.loadBlockData(oldPad);
                 var oldMenu = oldPad.getBlockMenu();
                 Block oldRocket = oldLocation.getBlock().getRelative(BlockFace.UP);
@@ -598,7 +603,19 @@ public final class NativeAlienProbe extends JavaPlugin {
                             + " expected=" + itemReceipt(physicalFuel)
                             + " actual=" + itemReceipt(restoredFuel));
                 }
-                if (variant.equals("source_restore_delivery_conflict")) {
+                if (variant.equals("source_restore_foreign_data")) {
+                    if (!empty(oldMenu.getItemInSlot(0)) || !empty(oldMenu.getItemInSlot(35))
+                            || oldRocketData == null || !foreignData.equals(oldRocketData.getAllData())
+                            || oldRocket.getType() != rocketItem.getItem().getType()
+                            || !"legacy cargo sentinel".equals(((org.bukkit.block.Skull) oldRocket.getState())
+                                    .getPersistentDataContainer().get(skullKey, PersistentDataType.STRING))) {
+                        throw new AssertionError("Foreign source metadata changed across restart");
+                    }
+                    for (int slot = 0; slot < oldDestination.getSize(); slot++) {
+                        if (slot != 8 && !empty(oldDestination.getItem(slot)))
+                            throw new AssertionError("Unexpected landing cargo after foreign source restoration");
+                    }
+                } else if (variant.equals("source_restore_delivery_conflict")) {
                     if (!empty(oldMenu.getItemInSlot(0)) || !empty(oldMenu.getItemInSlot(35))
                             || oldRocketData == null || !originalData.equals(oldRocketData.getAllData())
                             || !exact(first, oldDestination.getItem(9))) {
@@ -697,13 +714,14 @@ public final class NativeAlienProbe extends JavaPlugin {
             }
             Block source = rocket;
             if (variant.equals("source_before") || variant.equals("source_after") || variant.equals("source_data_after")
-                    || variant.equals("source_restore_delivery_conflict")) {
+                    || variant.equals("source_restore_delivery_conflict") || variant.equals("source_restore_foreign_data")) {
                 source = (Block) java.lang.reflect.Proxy.newProxyInstance(Block.class.getClassLoader(), new Class<?>[] {Block.class},
                         (proxy, method, arguments) -> {
                             if (method.getName().equals("setType") && arguments[0] == Material.AIR
                                     && injected.getAndIncrement() == 0) {
-                                if (variant.endsWith("after") || variant.equals("source_restore_delivery_conflict")) method.invoke(rocket, arguments);
-                                if (variant.equals("source_data_after")) controller.removeBlock(rocket.getLocation());
+                                if (variant.endsWith("after") || variant.startsWith("source_restore_")) method.invoke(rocket, arguments);
+                                if (variant.equals("source_data_after") || variant.equals("source_restore_foreign_data"))
+                                    controller.removeBlock(rocket.getLocation());
                                 throw new IllegalStateException("native fixture: rocket removal failed");
                             }
                             if (variant.equals("source_restore_delivery_conflict") && method.getName().equals("getState")
@@ -711,6 +729,13 @@ public final class NativeAlienProbe extends JavaPlugin {
                                 // Source restoration occurs after the original delivery rollback.
                                 // Simulate a callback returning an exact cargo image to the chest.
                                 inventory.setItem(9, first.clone());
+                            }
+                            if (variant.equals("source_restore_foreign_data") && method.getName().equals("getState")
+                                    && injected.compareAndSet(1, 2)) {
+                                // A different owner publishes metadata after the original
+                                // absence check, during physical skull restoration.
+                                var replacement = controller.createBlock(rocket.getLocation(), rocketItem.getId());
+                                foreignData.forEach(replacement::setData);
                             }
                             try { return method.invoke(rocket, arguments); }
                             catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
@@ -723,14 +748,26 @@ public final class NativeAlienProbe extends JavaPlugin {
                 if (fail) throw new AssertionError("Injected transfer fault returned a successful delivery");
             } catch (java.lang.reflect.InvocationTargetException failure) {
                 Throwable cause = failure.getCause();
-                boolean expectedRelease = !variant.equals("source_replaced") && !variant.equals("source_restore_delivery_conflict");
+                boolean expectedRelease = !variant.equals("source_replaced") && !variant.startsWith("source_restore_");
                 if (!fail || !cause.getClass().getSimpleName().equals("TransferException")
                         || !Boolean.valueOf(expectedRelease).equals(cause.getClass().getMethod("rollbackComplete").invoke(cause))
                         || !Boolean.valueOf(expectedRelease).equals(cause.getClass().getMethod("mayReleaseLaunch").invoke(cause))) {
                     throw new AssertionError("Native transfer rollback/release disposition differed: " + variant, cause);
                 }
             }
-            if (variant.equals("source_restore_delivery_conflict")) {
+            if (variant.equals("source_restore_foreign_data")) {
+                var replacement = controller.getBlockData(rocket.getLocation());
+                if (injected.get() != 2 || replacement == null || !foreignData.equals(replacement.getAllData())
+                        || !empty(menu.getItemInSlot(0)) || !empty(menu.getItemInSlot(35))
+                        || !exact(physicalFuel, menu.getItemInSlot(49))
+                        || !sameInventory(destinationBefore, inventory.getStorageContents())
+                        || rocket.getType() != rocketItem.getItem().getType()
+                        || !"legacy cargo sentinel".equals(((org.bukkit.block.Skull) rocket.getState())
+                                .getPersistentDataContainer().get(skullKey, PersistentDataType.STRING))) {
+                    throw new AssertionError("Foreign source data was overwritten during compensation");
+                }
+                getLogger().info("NATIVE_ROCKET_FOREIGN_RESTORE_DATA_PASS metadataPreserved=true cargoDebitRetained=true releaseDenied=true");
+            } else if (variant.equals("source_restore_delivery_conflict")) {
                 ItemStack[] conflict = destinationBefore.clone();
                 conflict[9] = first.clone();
                 if (injected.get() != 2 || !empty(menu.getItemInSlot(0)) || !empty(menu.getItemInSlot(35))
@@ -781,7 +818,7 @@ public final class NativeAlienProbe extends JavaPlugin {
         }
         // A writer changing a later selected destination slot must never be overwritten.
         // Exercise the production destination plan directly, with no source debit in this control.
-        Location controlLocation = new Location(world, 640, Math.max(world.getMinHeight() + 8, 64), 32 + 32 * cycle);
+        Location controlLocation = new Location(world, 704, Math.max(world.getMinHeight() + 8, 64), 32 + 32 * cycle);
         controlLocation.getChunk().addPluginChunkTicket(this);
         Block controlChest = controlLocation.getBlock();
         controlChest.setType(Material.CHEST, false);
