@@ -122,6 +122,58 @@ class NativeRecoveryItemImageTest {
     }
 
     @Test
+    void journalRejectsNonconservedExplicitPayloadBeforeAdmissionAndAfterReopen(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var journal = new RocketRecoveryJournal(directory);
+        var source = new RocketRecoveryJournal.Site(java.util.UUID.randomUUID(), 2, 80, -4);
+        var destination = new RocketRecoveryJournal.Site(source.world(), 34, 79, -4);
+        var attempt = java.util.UUID.randomUUID();
+        var cargo = empty(36);
+        cargo.put(0, countedItem(12, 4, 3));
+        var before = empty(9);
+        var after = empty(9);
+        after.put(0, countedItem(12, 4, 3));
+        byte[] valid = RocketRecoveryImage.encode(conservationPlan(cargo, before, after, List.of(), List.of()));
+        after.put(0, countedItem(13, 4, 3));
+        byte[] invalid = RocketRecoveryImage.encode(conservationPlan(cargo, before, after, List.of(), List.of()));
+        assertThrows(IOException.class, () -> journal.prepare(
+                new RocketRecoveryJournal.Receipt(source, destination, attempt, invalid)));
+        assertFalse(journal.hasPending(source));
+        assertTrue(journal.inspectPending().isEmpty());
+        var receipt = new RocketRecoveryJournal.Receipt(source, destination, attempt, valid);
+        journal.prepare(receipt);
+        assertArrayEquals(valid, journal.readPending(source).image());
+        assertEquals(1, RocketRecoveryJournal.inspectExisting(directory).size());
+
+        // A correctly rechecksummed but nonconserved GFI2 plan must not pass
+        // startup inspection. Preserve the original incident bytes; never
+        // turn invalid evidence into an absent reservation.
+        var pending = directory.resolve(source.world() + "_2_80_-4.pending");
+        byte[] record = java.nio.file.Files.readAllBytes(pending);
+        assertEquals(valid.length, invalid.length);
+        int imageOffset = 4 + 2 * (16 + 3 * 4) + 16 + 4;
+        assertArrayEquals(valid, Arrays.copyOfRange(record, imageOffset, record.length - 32));
+        System.arraycopy(invalid, 0, record, imageOffset, invalid.length);
+        byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(Arrays.copyOf(record, record.length - 32));
+        System.arraycopy(digest, 0, record, record.length - 32, 32);
+        java.nio.file.Files.write(pending, record);
+        var reopened = new RocketRecoveryJournal(directory);
+        assertTrue(reopened.hasPending(source));
+        assertThrows(IOException.class, () -> reopened.readPending(source));
+        assertThrows(IOException.class, () -> RocketRecoveryJournal.inspectExisting(directory));
+        assertThrows(IOException.class, () -> reopened.isReserved(destination));
+        assertThrows(IOException.class, () -> reopened.prepare(new RocketRecoveryJournal.Receipt(
+                new RocketRecoveryJournal.Site(source.world(), 100, 80, 100),
+                new RocketRecoveryJournal.Site(source.world(), 132, 79, 100),
+                java.util.UUID.randomUUID(), valid)));
+        assertArrayEquals(record, java.nio.file.Files.readAllBytes(pending));
+        try (var entries = java.nio.file.Files.list(directory)) {
+            assertEquals(1, entries.count());
+        }
+    }
+
+    @Test
     void duplicateCompoundKeyAndExcessiveExpansionAreRejected() throws IOException {
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {

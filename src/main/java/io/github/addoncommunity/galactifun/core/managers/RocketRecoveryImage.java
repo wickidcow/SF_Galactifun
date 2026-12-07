@@ -116,6 +116,18 @@ public final class RocketRecoveryImage {
         return buffer.toByteArray();
     }
 
+    /**
+     * An explicit GFI2 payload claims complete typed conservation. Verify that
+     * claim at the journal boundary as well as at the transfer caller. A valid
+     * checksum is not evidence that the planned quantities are conserved.
+     * Historical GFI1 and opaque foundation receipts keep their original scope.
+     */
+    static void validatePreparedPayload(byte[] bytes) throws IOException {
+        if (hasMagic(ByteBuffer.wrap(bytes), MAGIC_WITH_PAYLOAD)) {
+            RocketRecoveryObservation.verifyPreparedConservation(decode(bytes));
+        }
+    }
+
     /** Opaque foundation receipts have no structured drop plan; recognized GFI1/GFI2 images must decode exactly. */
     static int plannedOverflowCount(byte[] bytes) throws IOException {
         ByteBuffer header = ByteBuffer.wrap(bytes);

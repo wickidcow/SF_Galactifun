@@ -312,6 +312,7 @@ public final class RocketRecoveryJournal {
                 throw new java.nio.file.FileAlreadyExistsException(pending(receipt.source()).toString());
             }
             RocketRecoveryImage.validateNativeSiteBinding(receipt.image, receipt.source(), receipt.destination());
+            RocketRecoveryImage.validatePreparedPayload(receipt.image);
             Set<Site> requested = occupiedSites(receipt.source(), receipt.destination());
             Inspection index = inspectIndex();
             for (Site site : requested) {
@@ -347,6 +348,7 @@ public final class RocketRecoveryJournal {
                 }
                 byte[] image = in.readNBytes(length);
                 RocketRecoveryImage.validateNativeSiteBinding(image, storedSource, destination);
+                RocketRecoveryImage.validatePreparedPayload(image);
                 return new Receipt(storedSource, destination, attempt, image);
             }
         }
