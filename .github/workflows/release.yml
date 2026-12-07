@@ -225,6 +225,34 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
 
+      - name: Native abrupt process recovery after explicit world save
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/run_native_rocket_overflow.py \
+            --mode fixed \
+            --work .ci/overflow-abrupt \
+            --paper .ci/overflow/paper-26.3-273.jar \
+            --addon "build/libs/${OUTPUT_NAME}" \
+            --core .ci/Slimefun-Legacy4.1.83.jar \
+            --source-commit "$(git rev-parse HEAD)" \
+            --source-tree "$(git rev-parse HEAD^{tree})" \
+            --addon-sha256 "$(sha256sum "build/libs/${OUTPUT_NAME}" | cut -d' ' -f1)" \
+            --require-clean-runtime --abrupt-after-save
+      - name: Retain abrupt native proof and failed state
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-paper-26.3-native-overflow-abrupt
+          path: |
+            .ci/overflow-abrupt/
+            !.ci/overflow-abrupt/server/libraries/**
+            !.ci/overflow-abrupt/server/versions/**
+            !.ci/overflow-abrupt/server/cache/**
+          include-hidden-files: true
+          if-no-files-found: warn
+
       - name: Set up pinned connected teleport client
         uses: actions/setup-node@v4
         with:
