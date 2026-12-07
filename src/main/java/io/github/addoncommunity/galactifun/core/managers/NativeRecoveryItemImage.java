@@ -30,9 +30,16 @@ final class NativeRecoveryItemImage {
 
     static Object decode(byte[] bytes) throws IOException {
         if (bytes.length == 0) return ByteBuffer.allocate(0).asReadOnlyBuffer();
+        return parse(raw(bytes));
+    }
+
+    private static byte[] raw(byte[] bytes) throws IOException {
         if (bytes.length > LIMIT) throw new IOException("Oversized native item image");
-        byte[] raw = bytes.length >= 2 && bytes[0] == (byte) 0x1f && bytes[1] == (byte) 0x8b
+        return bytes.length >= 2 && bytes[0] == (byte) 0x1f && bytes[1] == (byte) 0x8b
                 ? inflate(bytes) : bytes;
+    }
+
+    private static Tag parse(byte[] raw) throws IOException {
         try (var in = new DataInputStream(new ByteArrayInputStream(raw))) {
             if (in.readUnsignedByte() != 10 || in.readUnsignedShort() != 0)
                 throw new IOException("Expected unnamed native item compound");
@@ -40,6 +47,30 @@ final class NativeRecoveryItemImage {
             if (in.read() != -1) throw new IOException("Trailing native item data");
             return root;
         }
+    }
+
+    // For conservation only, remove the top-level quantity from the identity.
+    // No component, nested count, data version, numeric tag type or string is normalized.
+    record Counted(Object identity, int count, int expandedBytes) {}
+
+    static Counted counted(byte[] bytes) throws IOException {
+        byte[] raw = raw(bytes);
+        Tag root = parse(raw);
+        if (!(root.value() instanceof Map<?, ?> compound)) throw new IOException("Expected native item compound");
+        var countKey = ByteBuffer.wrap(new byte[] {'c', 'o', 'u', 'n', 't'});
+        var idKey = ByteBuffer.wrap(new byte[] {'i', 'd'});
+        if (!(compound.get(countKey) instanceof Tag count) || count.type() != 3
+                || !(count.value() instanceof ByteBuffer value) || value.remaining() != 4
+                || value.getInt(value.position()) <= 0) {
+            throw new IOException("Invalid native item quantity");
+        }
+        if (!(compound.get(idKey) instanceof Tag id) || id.type() != 8
+                || !(id.value() instanceof ByteBuffer name) || !name.hasRemaining()) {
+            throw new IOException("Missing native item identifier");
+        }
+        var identity = new HashMap<Object, Object>(compound);
+        identity.remove(countKey);
+        return new Counted(Map.copyOf(identity), value.getInt(value.position()), raw.length);
     }
 
     // Native Java gzip writer uses a single member and no optional headers.

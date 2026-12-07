@@ -49,6 +49,78 @@ class NativeRecoveryItemImageTest {
         assertThrows(IOException.class, () -> NativeRecoveryItemImage.decode(Arrays.copyOf(a, a.length - 1)));
     }
 
+    private static byte[] countedItem(int count, int nestedCount, int tag) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(bytes)) {
+            out.writeByte(10); out.writeUTF("");
+            out.writeByte(8); out.writeUTF("id"); out.writeUTF("minecraft:stone");
+            out.writeByte(3); out.writeUTF("count"); out.writeInt(count);
+            out.writeByte(10); out.writeUTF("components");
+            out.writeByte(tag); out.writeUTF("count"); out.writeInt(nestedCount);
+            out.writeByte(0); out.writeByte(0);
+        }
+        return bytes.toByteArray();
+    }
+
+    @Test
+    void preparedNativeConservationIncludesExistingLandingAndRetainedPayload() throws IOException {
+        var cargo = empty(36);
+        cargo.put(0, countedItem(12, 4, 3));
+        var before = empty(9);
+        before.put(0, countedItem(5, 4, 3));
+        var after = empty(9);
+        after.put(0, gzip(countedItem(19, 4, 3)));
+        var retained = List.of(countedItem(6, 4, 3));
+        var overflow = List.of(countedItem(4, 4, 3));
+        RocketRecoveryObservation.verifyPreparedConservation(conservationPlan(cargo, before, after, retained, overflow));
+
+        // Loss, duplication, changed nested count and changed tag type all fail.
+        after.put(0, countedItem(18, 4, 3));
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(
+                conservationPlan(cargo, before, after, retained, overflow)));
+        after.put(0, countedItem(20, 4, 3));
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(
+                conservationPlan(cargo, before, after, retained, overflow)));
+        after.put(0, countedItem(19, 5, 3));
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(
+                conservationPlan(cargo, before, after, retained, overflow)));
+        after.put(0, countedItem(19, 4, 5));
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(
+                conservationPlan(cargo, before, after, retained, overflow)));
+        after.put(0, countedItem(19, 4, 3));
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(
+                conservationPlan(cargo, before, after, List.of(), overflow)));
+        cargo.remove(35);
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(
+                conservationPlan(cargo, before, after, retained, overflow)));
+    }
+
+    @Test
+    void malformedOrLegacyConservationEvidenceCannotPass() throws IOException {
+        var cargo = empty(36);
+        var before = empty(9);
+        var after = empty(9);
+        var legacy = new RocketRecoveryImage.Image(new byte[] {1}, new byte[] {2}, new byte[] {3},
+                slots(cargo), slots(before), slots(after), List.of());
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(legacy));
+        RocketRecoveryObservation.verifyPreparedConservation(conservationPlan(cargo, before, after, List.of(), List.of()));
+        cargo.put(0, countedItem(0, 4, 3));
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(
+                conservationPlan(cargo, before, after, List.of(), List.of())));
+        cargo.put(0, countedItem(-1, 4, 3));
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(
+                conservationPlan(cargo, before, after, List.of(), List.of())));
+        cargo.put(0, new byte[] {1, 2});
+        assertThrows(IOException.class, () -> RocketRecoveryObservation.verifyPreparedConservation(
+                conservationPlan(cargo, before, after, List.of(), List.of())));
+    }
+
+    private static RocketRecoveryImage.Image conservationPlan(Map<Integer, byte[]> cargo, Map<Integer, byte[]> before,
+            Map<Integer, byte[]> after, List<byte[]> retained, List<byte[]> overflow) {
+        return new RocketRecoveryImage.Image(new byte[] {1}, new byte[] {2}, new byte[] {3},
+                slots(cargo), slots(before), slots(after), overflow, java.util.Optional.of(retained));
+    }
+
     @Test
     void duplicateCompoundKeyAndExcessiveExpansionAreRejected() throws IOException {
         var bytes = new ByteArrayOutputStream();

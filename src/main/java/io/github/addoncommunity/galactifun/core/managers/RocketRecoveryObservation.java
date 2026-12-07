@@ -65,6 +65,48 @@ public final class RocketRecoveryObservation {
                 compareSlots(byIndex(image.before()), byIndex(image.after()), landing, nativeImages));
     }
 
+    /**
+     * Read-only algebraic check of the prepared native GFI2 plan, not of a
+     * live or saved world. Cargo + retained payload + existing landing must
+     * equal planned landing + overflow for every full typed unit identity.
+     * Only the root count is separated from identity; all nested data remains
+     * exact. GFI1 lacks independent retained payload and cannot prove this.
+     */
+    public static void verifyPreparedConservation(RocketRecoveryImage.Image image) throws IOException {
+        var retained = image.retainedPayload().orElseThrow(
+                () -> new IOException("Recovery plan lacks explicit retained payload"));
+        Map<Integer, byte[]> cargo = byIndex(image.cargo());
+        if (cargo.size() != CARGO_SLOTS) throw new IOException("Incomplete physical cargo plan");
+        var balance = new ConservationBalance();
+        for (int i = 0; i < CARGO_SLOTS; i++) {
+            if (!cargo.containsKey(i)) throw new IOException("Invalid physical cargo plan");
+            balance.add(cargo.get(i), 1);
+        }
+        for (byte[] item : retained) balance.add(item, 1);
+        for (var slot : image.before()) balance.add(slot.item(), 1);
+        for (var slot : image.after()) balance.add(slot.item(), -1);
+        for (byte[] item : image.overflow()) balance.add(item, -1);
+        if (!balance.quantities.isEmpty()) throw new IOException("Prepared native cargo plan is not conserved");
+    }
+
+    private static final class ConservationBalance {
+        // The encoded journal is bounded, but compressed item images can expand.
+        // Refuse excessive aggregate expansion instead of retaining an unbounded map.
+        private static final long MAX_EXPANDED = 32L * 1024 * 1024;
+        private long expanded;
+        private final Map<Object, Long> quantities = new LinkedHashMap<>();
+
+        void add(byte[] bytes, int sign) throws IOException {
+            if (bytes.length == 0) return;
+            var item = NativeRecoveryItemImage.counted(bytes);
+            expanded += item.expandedBytes();
+            if (expanded > MAX_EXPANDED) throw new IOException("Prepared native cargo conservation budget exceeded");
+            long next = quantities.getOrDefault(item.identity(), 0L) + sign * (long) item.count();
+            if (next == 0) quantities.remove(item.identity());
+            else quantities.put(item.identity(), next);
+        }
+    }
+
     private static Map<Integer, byte[]> byIndex(List<RocketRecoveryImage.Slot> slots) {
         Map<Integer, byte[]> result = new LinkedHashMap<>();
         for (var slot : slots) result.put(slot.index(), slot.item());

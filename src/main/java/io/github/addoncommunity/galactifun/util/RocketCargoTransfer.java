@@ -254,6 +254,9 @@ public final class RocketCargoTransfer {
                 || !Arrays.equals(landingImage, captureLandingImage(landingBlock))) {
             throw new IllegalStateException("Pad or landing metadata changed during recovery capture");
         }
+        // Validate the complete typed plan before journaling or any debit.
+        // This is not proof of physical delivery or durable completion.
+        io.github.addoncommunity.galactifun.core.managers.RocketRecoveryObservation.verifyPreparedConservation(image);
         return RocketRecoveryImage.encode(image);
     }
 
