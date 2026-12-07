@@ -190,6 +190,24 @@ class RocketRecoveryJournalTest {
     }
 
     @Test
+    void initializationRequiresExistingTrustedParentAndNeverCreatesAncestors() throws Exception {
+        Path missing = directory.resolve("unprovisioned");
+        Path nested = missing.resolve("journal");
+        assertThrows(IOException.class, () -> new RocketRecoveryJournal(nested));
+        assertFalse(Files.exists(missing));
+        Path file = directory.resolve("not-a-directory");
+        byte[] original = {7, 8, 9};
+        Files.write(file, original);
+        assertThrows(IOException.class, () -> new RocketRecoveryJournal(file.resolve("journal")));
+        assertArrayEquals(original, Files.readAllBytes(file));
+        Files.createDirectory(missing);
+        var journal = new RocketRecoveryJournal(nested);
+        var receipt = new Receipt(source, destination, UUID.randomUUID(), bytes);
+        journal.prepare(receipt);
+        assertArrayEquals(bytes, new RocketRecoveryJournal(nested).readPending(source).image());
+    }
+
+    @Test
     void vanishedJournalDirectoryIsNotAnAbsentReservation() throws Exception {
         Path nested = directory.resolve("journal");
         var journal = new RocketRecoveryJournal(nested);

@@ -74,13 +74,27 @@ public final class RocketRecoveryJournal {
 
     public RocketRecoveryJournal(Path directory) throws IOException {
         this.directory = directory.toAbsolutePath().normalize();
-        Files.createDirectories(this.directory);
+        Path parent = this.directory.getParent();
+        if (parent == null) throw new IOException("Missing trusted journal parent");
+        var parentBefore = Files.readAttributes(parent, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!parentBefore.isDirectory()) throw new IOException("Invalid trusted journal parent");
+        // Do not recursively create unforced ancestors. The caller must provision an
+        // existing trusted parent; verify directory-force support before creating a leaf.
+        forceDirectory(parent);
+        try {
+            Files.createDirectory(this.directory);
+        } catch (java.nio.file.FileAlreadyExistsException existing) {
+            // Reopening existing evidence is permitted; never replace a file or link.
+        }
         var attributes = Files.readAttributes(this.directory, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (!attributes.isDirectory()) throw new IOException("Invalid journal directory");
         this.directoryKey = attributes.fileKey();
-        // A platform that cannot force directory metadata must not admit a durable write.
         forceDirectory(this.directory);
-        forceDirectory(this.directory.getParent());
+        forceDirectory(parent);
+        var parentAfter = Files.readAttributes(parent, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!parentAfter.isDirectory() || (parentBefore.fileKey() != null && !parentBefore.fileKey().equals(parentAfter.fileKey()))) {
+            throw new IOException("Trusted journal parent changed during initialization");
+        }
         requireDirectory();
     }
 
