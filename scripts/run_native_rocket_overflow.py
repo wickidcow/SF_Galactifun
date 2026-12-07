@@ -96,6 +96,9 @@ def verify_saved_overflow_journal(directory, snapshot, name):
     import verify_rocket_overflow_receipts as reader
 
     def checked(path):
+        require(path.is_file() and not path.is_symlink() and
+                32 < path.stat().st_size <= 16 * 1024 * 1024 + 256,
+                'Missing or oversized saved overflow receipt: ' + path.name)
         raw = path.read_bytes()
         require(len(raw) > 32 and hashlib.sha256(raw[:-32]).digest() == raw[-32:],
                 'Invalid saved overflow receipt checksum: ' + path.name)
