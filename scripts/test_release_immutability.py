@@ -131,13 +131,17 @@ def verify_native_candidate_gates(build: str, release: str) -> None:
                            "name: paper-26.3-native-overflow-admission\n")
                   .replace("name: release-paper-26.3-native-overflow-abrupt\n",
                            "name: paper-26.3-native-overflow-abrupt\n")
+                  .replace("name: release-paper-26.3-native-overflow-mid-transfer\n",
+                           "name: paper-26.3-native-overflow-mid-transfer\n")
                   .replace("name: release-paper-26.3-connected-teleport\n",
                            "name: paper-26.3-connected-teleport\n")
                   .replace('-PprojectVersion="$VERSION"', "-PprojectVersion=1.0.11"))
     if candidate != normalized:
         raise PolicyError("Publisher and CI must run identical native candidate gates")
     required = (
-        "--abrupt-after-save",
+        "--mid-transfer",
+        "--work .ci/overflow-mid-transfer",
+        "name: paper-26.3-native-overflow-mid-transfer\n",
         "--work .ci/overflow-abrupt",
         "name: paper-26.3-native-overflow-abrupt\n",
         "python3 scripts/test_rocket_overflow_receipts.py",
@@ -153,8 +157,10 @@ def verify_native_candidate_gates(build: str, release: str) -> None:
             raise PolicyError("Missing or duplicate native candidate requirement: " + token)
     for token in ("python3 scripts/run_native_rocket_overflow.py", "--mode fixed", "--require-clean-runtime",
                   "--paper .ci/overflow/paper-26.3-273.jar"):
-        if candidate.count(token) != 2:
-            raise PolicyError("Both recovery lanes must retain strict fixed-mode validation: " + token)
+        if candidate.count(token) != 3:
+            raise PolicyError("All three recovery lanes must retain strict fixed-mode validation: " + token)
+    if candidate.count("--abrupt-after-save") != 2:
+        raise PolicyError("Both abrupt lanes must retain explicit pre-kill save qualification")
     abrupt_start = "      - name: Native abrupt process recovery after explicit world save\n"
     abrupt_end = "      - name: Retain abrupt native proof and failed state\n"
     if candidate.count(abrupt_start) != 1 or candidate.count(abrupt_end) != 1:
@@ -165,17 +171,27 @@ def verify_native_candidate_gates(build: str, release: str) -> None:
                   "--paper .ci/overflow/paper-26.3-273.jar", "--core .ci/Slimefun-Legacy4.1.83.jar"):
         if abrupt.count(token) != 1:
             raise PolicyError("Missing abrupt recovery requirement: " + token)
+    mid_start = "      - name: Native abrupt process recovery during real in-flight transfer\n"
+    mid_end = "      - name: Retain in-flight native proof and failed state\n"
+    if candidate.count(mid_start) != 1 or candidate.count(mid_end) != 1:
+        raise PolicyError("Missing or duplicate in-flight recovery steps")
+    mid = candidate.split(mid_start, 1)[1].split(mid_end, 1)[0]
+    for token in ("python3 scripts/run_native_rocket_overflow.py", "--mode fixed",
+                  "--work .ci/overflow-mid-transfer", "--require-clean-runtime --abrupt-after-save --mid-transfer",
+                  "--paper .ci/overflow/paper-26.3-273.jar", "--core .ci/Slimefun-Legacy4.1.83.jar"):
+        if mid.count(token) != 1:
+            raise PolicyError("Missing in-flight recovery requirement: " + token)
     for token in ('--addon "dist/${OUTPUT_NAME}"',
                   '--source-commit "$(git rev-parse HEAD)"',
                   '--source-tree "$(git rev-parse HEAD^{tree})"',
                   '--addon-sha256 "$(sha256sum "dist/${OUTPUT_NAME}" | cut -d\' \' -f1)"'):
-        if candidate.count(token) != 3 or abrupt.count(token) != 1:
-            raise PolicyError("All three native gates must bind the exact rebuilt artifact/source: " + token)
+        if candidate.count(token) != 4 or abrupt.count(token) != 1 or mid.count(token) != 1:
+            raise PolicyError("All four native gates must bind the exact rebuilt artifact/source: " + token)
     if "continue-on-error:" in candidate:
         raise PolicyError("Candidate-native qualification cannot ignore failures")
     conditions = re.findall(r"(?m)^        if: (.+)$", candidate)
-    if conditions != ["always()", "always()", "always()"]:
-        raise PolicyError("Only the three evidence-retention steps may be conditional")
+    if conditions != ["always()", "always()", "always()", "always()"]:
+        raise PolicyError("Only the four evidence-retention steps may be conditional")
     if release.index(release_end) >= release.index("      - name: Publish a new release only"):
         raise PolicyError("Candidate-native verification must precede publication")
 
@@ -315,6 +331,12 @@ class ReleaseImmutabilityTest(unittest.TestCase):
         with self.assertRaises(PolicyError):
             verify_native_candidate_gates(self.build.replace(token, "--require-clean-runtime"),
                                           self.release.replace(token, "--require-clean-runtime"))
+
+    def test_mid_transfer_gate_cannot_be_substituted_with_post_save_kill(self):
+        token = "--require-clean-runtime --abrupt-after-save --mid-transfer"
+        with self.assertRaises(PolicyError):
+            verify_native_candidate_gates(self.build.replace(token, "--require-clean-runtime --abrupt-after-save"),
+                                          self.release.replace(token, "--require-clean-runtime --abrupt-after-save"))
 
     def test_publisher_native_gates_cannot_test_different_jar(self):
         with self.assertRaises(PolicyError):

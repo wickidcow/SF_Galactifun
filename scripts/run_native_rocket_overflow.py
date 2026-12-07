@@ -546,7 +546,7 @@ def main():
                 process.wait(timeout=15)
                 validate_abrupt_exit(process.returncode, log_path.read_text(errors='replace'), marker)
                 if mid_transfer is not None:
-                    (evidence / 'mid-transfer-kill.json').write_text(json.dumps(mid_transfer, indent=2) + '\\n')
+                    (evidence / 'mid-transfer-kill.json').write_text(json.dumps(mid_transfer, indent=2) + '\n')
                 require(saved_receipt_hashes(probe, names) == pre_kill, 'Receipts changed across kill')
                 abrupt = {'signal': 'SIGKILL', 'process_exit': process.returncode,
                           'save_acknowledged': True, 'graceful_stop_requested': False,
@@ -686,7 +686,7 @@ def main():
                     {'cargo': 'BEFORE_ONLY', 'landing': 'BEFORE_ONLY'}, 'Saved in-flight state differs')
             mid_transfer['restart_sha256'] = sha(after_path)
             mid_transfer['scope'] = 'pre-transfer save, external kill before source removal; no replay, refund or release authority'
-            (evidence / 'mid-transfer-review.json').write_text(json.dumps(mid_transfer, indent=2) + '\\n')
+            (evidence / 'mid-transfer-review.json').write_text(json.dumps(mid_transfer, indent=2) + '\n')
         restart = {'cases': list(names), 'process_exit': process.returncode,
                    'journal_release_receipts': release_receipt_hashes,
                    'log_sha256': sha(restart_log), 'log_review': restart_logs,
