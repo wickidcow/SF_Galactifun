@@ -63,8 +63,104 @@ def verify_saved_state(before, after, name):
             require(a[field] is not None and a[field]['type'] == 'GRAY_STAINED_GLASS_PANE',
                     'Generated background differs: ' + name)
         stack(a.pop(field), b.pop(field), name + '/' + field)
+    def entity(left, right, label):
+        left, right = dict(left), dict(right)
+        stack(left.pop('stack'), right.pop('stack'), label)
+        require(left == right, 'Saved entity identity differs: ' + label)
+
+    left, right = a.pop('overflowEntities'), b.pop('overflowEntities')
+    rollback = name == 'journal_cancel'
+    require(len(left) == len(right) == (2 if rollback else 11), 'Saved entity count differs: ' + name)
+    ids = set()
+    for index, (x, y) in enumerate(zip(left, right)):
+        require(set(x) == {'index', 'uuid', 'world', 'admitted', 'stack'} and
+                x['index'] == index and x['uuid'] not in ids and x['world'] == a['world'] and
+                x['admitted'] is (not rollback or index == 0) and
+                (x['stack'] is None) is rollback, 'Saved overflow shape differs: ' + name)
+        ids.add(x['uuid'])
+        entity(x, y, name + '/overflow/' + str(index))
+    foreign_a, foreign_b = a.pop('foreignEntity'), b.pop('foreignEntity')
+    require(set(foreign_a) == {'uuid', 'world', 'stack'} and foreign_a['uuid'] not in ids
+            and foreign_a['world'] == a['world'] and foreign_a['stack']['type'] == 'GOLD_INGOT'
+            and foreign_a['stack']['amount'] == 4, 'Saved foreign control differs: ' + name)
+    entity(foreign_a, foreign_b, name + '/foreign')
     require(a == b and a.get('padData', {}).get('native-recovery-probe') == name + ':9007199254741111',
             'Saved block, durable pad metadata or journal differs: ' + name)
+
+
+def verify_saved_overflow_journal(directory, snapshot, name):
+    """Independently bind saved entity UUIDs and typed stacks to the original forced GFR1/GFO1 bytes."""
+    import io
+    import struct
+    import uuid
+    import verify_rocket_overflow_receipts as reader
+
+    def checked(path):
+        raw = path.read_bytes()
+        require(len(raw) > 32 and hashlib.sha256(raw[:-32]).digest() == raw[-32:],
+                'Invalid saved overflow receipt checksum: ' + path.name)
+        return raw
+
+    def decode(data):
+        stream = io.BytesIO(data)
+        def take(n):
+            require(0 <= n <= len(data) - stream.tell(), 'Truncated saved overflow receipt')
+            return stream.read(n)
+        def integer():
+            return struct.unpack('>i', take(4))[0]
+        def blob():
+            return take(integer())
+        return stream, take, integer, blob
+
+    pending = list(directory.glob('*.pending'))
+    require(len(pending) == 1, 'Missing unique saved pending receipt: ' + name)
+    raw = checked(pending[0])
+    stream, take, integer, blob = decode(raw[:-32])
+    require(integer() == 0x47465231, 'Invalid saved pending version')
+    source, destination = take(28), take(28)
+    for site, coords in ((source, snapshot['source']), (destination, snapshot['landing'])):
+        require(str(uuid.UUID(bytes=site[:16])) == snapshot['world'] and
+                list(struct.unpack('>iii', site[16:])) == coords, 'Saved journal site differs')
+    attempt = str(uuid.UUID(bytes=take(16)))
+    image = blob()
+    require(not stream.read(1), 'Trailing saved pending receipt')
+    stream, take, integer, blob = decode(image)
+    require(integer() == 0x47464931, 'Invalid saved image version')
+    for _ in range(3):
+        blob()
+    for expected in (36, 27, 27):
+        require(integer() == expected, 'Invalid saved journal slot count')
+        for index in range(expected):
+            require(integer() == index, 'Invalid saved journal slot index')
+            blob()
+    require(integer() == 11, 'Invalid saved overflow plan count')
+    planned = [blob() for _ in range(11)]
+    require(not stream.read(1), 'Trailing saved image')
+    prefix = pending[0].name.removesuffix('.pending') + '_' + attempt + '_overflow_'
+    expected_files = set()
+    for row in snapshot['overflowEntities']:
+        index = row['index']
+        for admitted in (False, True):
+            path = directory / (prefix + str(index) + ('.admitted' if admitted else '.intent'))
+            if admitted and not row['admitted']:
+                require(not path.exists(), 'Unexpected saved overflow admission')
+                continue
+            expected_files.add(path.name)
+            evidence = checked(path)
+            require(len(evidence) == 153, 'Invalid saved overflow record length')
+            stream, take, integer, _ = decode(evidence[:-32])
+            require(integer() == 0x47464f31 and take(1) == bytes([int(admitted)]) and
+                    str(uuid.UUID(bytes=take(16))) == attempt and integer() == index and
+                    str(uuid.UUID(bytes=take(16))) == row['world'] and
+                    str(uuid.UUID(bytes=take(16))) == row['uuid'] and
+                    take(32) == hashlib.sha256(raw).digest() and
+                    take(32) == hashlib.sha256(planned[index]).digest() and not stream.read(1),
+                    'Saved overflow receipt binding differs: ' + path.name)
+        if row['stack'] is not None:
+            require(reader.nbt(base64.b64decode(row['stack']['bytes'], validate=True)) == reader.nbt(planned[index]),
+                    'Saved native entity payload differs from original plan: ' + name)
+    require({p.name for p in directory.iterdir() if p.suffix in ('.intent', '.admitted')} == expected_files,
+            'Unexpected saved overflow record set: ' + name)
 
 
 def download_paper(destination, evidence):
@@ -374,6 +470,7 @@ def main():
             before = json.loads((probe / (name + '-saved-before.json')).read_text())
             after = json.loads((probe / (name + '-saved-after.json')).read_text())
             verify_saved_state(before, after, name)
+            verify_saved_overflow_journal(probe / name, before, name)
             require(before['world'] == observed['world']
                     and len(before['cargo']) == 36 and len(before['landingSlots']) == 27
                     and before['fuel'] is not None and before['padMarker'] is not None
@@ -387,7 +484,7 @@ def main():
         restart = {'cases': list(names), 'process_exit': process.returncode,
                    'log_sha256': sha(restart_log), 'log_review': restart_logs,
                    'original_receipts': original, 'observed_receipts': actual,
-                   'scope': 'normal stopped-world restart; full typed NBT equality, raw receipts retained; no abrupt crash, entity persistence or automatic recovery claim'}
+                   'scope': 'normal stopped-world restart; full typed NBT equality, raw receipts retained; controlled overflow and foreign entity UUID/item persistence; no abrupt crash, pickup, despawn or automatic recovery claim'}
         (evidence / 'saved-world-restart-review.json').write_text(json.dumps(restart, indent=2) + '\n')
     ACTIVE_PHASE = 'independent-native-oracle'
     result = (reader.review if args.mode == 'baseline' else reader.review_fixed)(plugins / 'NativeRocketOverflowProbe')

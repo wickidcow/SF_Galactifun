@@ -577,7 +577,18 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             if (!(boolean) journalType.getMethod("hasPending", siteType).invoke(reopened, site))
                 throw new AssertionError("Journaled transfer lost pending reservation");
             write(name + ".json", Map.of("outcome", expectedOutcome, "overflow", expected, "pending", true, "verified", true));
-            write(name + "-saved-before.json", recoverySnapshot(name, rocket, destination, menu));
+            // Only after the real transfer and live admission assertions: stabilize
+            // disposable fixture drops against motion, despawn and pickup. The test
+            // qualifies persisted entity identity, not normal item lifetime.
+            for (Object entry : evidence) {
+                UUID id = (UUID) entry.getClass().getMethod("entity").invoke(entry);
+                if (rocket.getWorld().getEntity(id) instanceof Item item) stabilizeFixtureItem(item);
+            }
+            stabilizeFixtureItem(foreign);
+            var snapshot = recoverySnapshot(name, rocket, destination, menu);
+            snapshot.put("overflowEntities", recoveryEntities(name, rocket.getWorld(), receipt, reopened, loader));
+            snapshot.put("foreignEntity", savedForeignEntity(rocket.getWorld(), foreign.getUniqueId(), name));
+            write(name + "-saved-before.json", snapshot);
             if (name.equals("journal_success")) committedJournalDestination = destination;
             getLogger().info("NATIVE_JOURNALED_TRANSFER_VERIFIED " + name);
         } finally {
@@ -665,8 +676,11 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                         }
                         getLogger().info("NATIVE_RECOVERY_TYPED_OBSERVATION_VERIFIED " + name + " " + expectedState);
                         Map<String, Object> actual = recoverySnapshot(name, rocket, destination, menu);
-                        write(name + "-saved-after.json", actual);
                         var before = com.google.gson.JsonParser.parseString(Files.readString(getDataFolder().toPath().resolve(name + "-saved-before.json")));
+                        UUID foreignId = UUID.fromString(before.getAsJsonObject().getAsJsonObject("foreignEntity").get("uuid").getAsString());
+                        actual.put("overflowEntities", recoveryEntities(name, world, receipt, journal, loader));
+                        actual.put("foreignEntity", savedForeignEntity(world, foreignId, name));
+                        write(name + "-saved-after.json", actual);
                         var after = com.google.gson.JsonParser.parseString(Files.readString(getDataFolder().toPath().resolve(name + "-saved-after.json")));
                         verifySavedState(before.getAsJsonObject(), after.getAsJsonObject(), name);
                         getLogger().info("NATIVE_RECOVERY_SAVED_WORLD_VERIFIED " + name);
@@ -714,7 +728,88 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                     throw new AssertionError("Saved stack field missing: " + field);
             } else verifySavedStack(a, b, name + "/" + field);
         }
+        var left = before.remove("overflowEntities").getAsJsonArray();
+        var right = after.remove("overflowEntities").getAsJsonArray();
+        int expected = name.equals("journal_cancel") ? 2 : 11;
+        if (left.size() != expected || right.size() != expected)
+            throw new AssertionError("Saved overflow layout differs: " + name);
+        for (int i = 0; i < expected; i++)
+            verifySavedEntity(left.get(i).getAsJsonObject(), right.get(i).getAsJsonObject(), name + "/overflow/" + i);
+        verifySavedEntity(before.remove("foreignEntity").getAsJsonObject(),
+                after.remove("foreignEntity").getAsJsonObject(), name + "/foreign");
         if (!before.equals(after)) throw new AssertionError("Saved block, metadata or journal differs: " + name);
+    }
+
+    private static void verifySavedEntity(com.google.gson.JsonObject before, com.google.gson.JsonObject after, String label) {
+        verifySavedStack(before.remove("stack"), after.remove("stack"), label);
+        if (!before.equals(after)) throw new AssertionError("Saved entity identity differs: " + label);
+    }
+
+    private static void stabilizeFixtureItem(Item item) {
+        item.setVelocity(new org.bukkit.util.Vector(0, 0, 0));
+        item.setGravity(false);
+        item.setUnlimitedLifetime(true);
+        item.setPickupDelay(32767);
+    }
+
+    private static Map<String, Object> savedForeignEntity(World world, UUID id, String name) {
+        if (!(world.getEntity(id) instanceof Item item) || !item.isValid() || item.isDead()
+                || !item.getWorld().getUID().equals(world.getUID()))
+            throw new AssertionError("Foreign saved entity missing: " + name);
+        ItemStack actual = item.getItemStack();
+        if (actual.getType() != Material.GOLD_INGOT || actual.getAmount() != 4
+                || !name.equals(actual.getItemMeta().getPersistentDataContainer().get(key("foreign"), PersistentDataType.STRING)))
+            throw new AssertionError("Foreign saved entity changed: " + name);
+        return Map.of("uuid", id.toString(), "world", world.getUID().toString(), "stack", stack(actual));
+    }
+
+    private static List<Map<String, Object>> recoveryEntities(String name, World world, Object receipt,
+                                                               Object journal, ClassLoader loader) throws Exception {
+        Class<?> imageType = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage");
+        Object image = imageType.getMethod("decode", byte[].class)
+                .invoke(null, receipt.getClass().getMethod("image").invoke(receipt));
+        List<?> planned = (List<?>) image.getClass().getMethod("overflow").invoke(image);
+        List<?> evidence = (List<?>) journal.getClass().getMethod("readOverflowEvidence", receipt.getClass()).invoke(journal, receipt);
+        boolean rollback = name.equals("journal_cancel");
+        if (planned.size() != 11 || evidence.size() != (rollback ? 2 : 11))
+            throw new AssertionError("Saved overflow plan/evidence dimensions differ: " + name);
+        var ids = new java.util.HashSet<UUID>();
+        var rows = new ArrayList<Map<String, Object>>();
+        for (int i = 0; i < evidence.size(); i++) {
+            Object entry = evidence.get(i);
+            UUID id = (UUID) entry.getClass().getMethod("entity").invoke(entry);
+            UUID entityWorld = (UUID) entry.getClass().getMethod("world").invoke(entry);
+            boolean admitted = (boolean) entry.getClass().getMethod("admitted").invoke(entry);
+            int index = (int) entry.getClass().getMethod("index").invoke(entry);
+            if (index != i || !ids.add(id) || !entityWorld.equals(world.getUID()) || admitted != (!rollback || i == 0))
+                throw new AssertionError("Saved overflow journal identity differs: " + name + "/" + i);
+            var row = new LinkedHashMap<String, Object>();
+            row.put("index", index);
+            row.put("uuid", id.toString());
+            row.put("world", entityWorld.toString());
+            row.put("admitted", admitted);
+            var live = world.getEntity(id);
+            if (rollback) {
+                if (live != null) throw new AssertionError("Rolled-back overflow reappeared: " + id);
+                row.put("stack", null);
+            } else {
+                if (!(live instanceof Item item) || !item.isValid() || item.isDead()
+                        || !item.getWorld().getUID().equals(entityWorld)
+                        || !ItemStack.deserializeBytes((byte[]) planned.get(i)).equals(item.getItemStack()))
+                    throw new AssertionError("Saved admitted overflow absent or changed: " + id);
+                row.put("stack", stack(item.getItemStack()));
+            }
+            rows.add(row);
+        }
+        // Detect unrecorded copies in the two loaded fixture chunks, including a
+        // reappearing rollback entity with a different UUID. Not a whole-world scan.
+        for (Item item : world.getEntitiesByClass(Item.class)) {
+            var meta = item.getItemStack().getItemMeta();
+            if (meta != null && name.equals(meta.getPersistentDataContainer().get(key("case"), PersistentDataType.STRING))
+                    && (rollback || !ids.contains(item.getUniqueId())))
+                throw new AssertionError("Unexpected loaded overflow entity: " + item.getUniqueId());
+        }
+        return rows;
     }
 
     private Map<String, Object> recoverySnapshot(String name, Block rocket, Block destination,
