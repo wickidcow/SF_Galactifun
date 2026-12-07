@@ -136,6 +136,7 @@ public final class RocketCargoTransfer {
         } catch (RuntimeException failure) {
             boolean dropsRestored = drops == null || drops.rollback(failure);
             boolean restored = landing.rollback(failure) && dropsRestored;
+            if (restored) restored = deliveryStillRolledBack(landing, drops, failure);
             // Restoring source while a destination write is unaccounted for can duplicate cargo.
             // Keep the launch locked for operator inspection if any rollback is uncertain.
             if (restored) {
@@ -155,7 +156,7 @@ public final class RocketCargoTransfer {
                 // A source conflict must still deny launch release, even when
                 // the pad cargo is restored. After an attempted source removal,
                 // retain the stricter requirement to recover the original source.
-                if (sourceOwned || !removingSource) {
+                if ((sourceOwned || !removingSource) && deliveryStillRolledBack(landing, drops, failure)) {
                     try {
                         cargoRestored = cargo.restore();
                     } catch (RuntimeException rollbackFailure) {
@@ -166,7 +167,7 @@ public final class RocketCargoTransfer {
                 if (restored) {
                     try {
                         // Cargo compensation may itself invoke external code.
-                        restored = source.matches();
+                        restored = source.matches() && deliveryStillRolledBack(landing, drops, failure);
                     } catch (RuntimeException verificationFailure) {
                         failure.addSuppressed(verificationFailure);
                         restored = false;
@@ -194,6 +195,17 @@ public final class RocketCargoTransfer {
             catch (RuntimeException failure) { throw new TransferException(failure, false); }
         }
         return landing.leftovers;
+    }
+
+    // A later native callback can invalidate earlier rollback observations. Never
+    // compensate source cargo against stale delivery evidence or repeat delivery writes.
+    private static boolean deliveryStillRolledBack(LandingPlan landing, DropPlan drops, RuntimeException failure) {
+        try {
+            return landing.matchesBefore() && (drops == null || drops.matchesRolledBack());
+        } catch (RuntimeException verificationFailure) {
+            failure.addSuppressed(verificationFailure);
+            return false;
+        }
     }
 
     /**
@@ -414,6 +426,14 @@ public final class RocketCargoTransfer {
             }
         }
 
+        private boolean matchesBefore() {
+            if (!attached()) return false;
+            for (int slot = 0; slot < before.length; slot++) {
+                if (!same(before[slot], destination.getItem(slot))) return false;
+            }
+            return attached();
+        }
+
         private boolean attached() {
             if (block == null) return true; // Preserve the existing inventory-only transfer API.
             return block.getType() == Material.CHEST && blockState.equals(block.getBlockData())
@@ -528,6 +548,13 @@ public final class RocketCargoTransfer {
             return restored;
         }
 
+        private boolean matchesRolledBack() {
+            for (Drop drop : planned) {
+                if (!drop.matchesRolledBack()) return false;
+            }
+            return true;
+        }
+
         private void close() {
             HandlerList.unregisterAll(this);
         }
@@ -542,6 +569,7 @@ public final class RocketCargoTransfer {
         private boolean started;
         private boolean admitted;
         private boolean uncertain;
+        private boolean rollbackVerified;
 
         private Drop(ItemStack expected) {
             this.expected = expected.clone();
@@ -563,7 +591,17 @@ public final class RocketCargoTransfer {
             return !item.isValid() && world.getEntity(id) == null;
         }
 
+        private boolean matchesRolledBack() {
+            return rollbackVerified && !uncertain
+                    && (item == null || (absent() && (!admitted || item.isDead())));
+        }
+
         private boolean rollback() {
+            rollbackVerified = rollbackOnce();
+            return rollbackVerified;
+        }
+
+        private boolean rollbackOnce() {
             if (!started) return true;
             if (item == null) return !uncertain; // Native pre-spawn consumer was never reached.
             if (liveExact()) {
