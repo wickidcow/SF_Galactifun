@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -166,6 +167,27 @@ def verify_saved_overflow_journal(directory, snapshot, name):
             'Unexpected saved overflow record set: ' + name)
 
 
+def validate_abrupt_exit(returncode, output, marker):
+    require(returncode == -signal.SIGKILL, 'Expected externally killed native JVM')
+    require(output.count(marker) == 1 and output.count('Saved the game') == 1
+            and output.index(marker) < output.index('Saved the game'),
+            'Missing or reordered native save-all flush acknowledgement')
+    require(not re.search(r'Stopping server|Stopping the server|Disabling Galactifun|NATIVE_OVERFLOW_FIXTURE_INCOMPLETE',
+                          output, re.I), 'Unexpected graceful shutdown or incomplete fixture')
+
+
+def saved_receipt_hashes(probe, names):
+    original = {}
+    for name in names:
+        before = probe / (name + '-saved-before.json')
+        require(before.is_file() and not before.is_symlink(), 'Missing initial saved-state receipt: ' + name)
+        original[str(before.relative_to(probe))] = sha(before)
+        for record in sorted((probe / name).iterdir()):
+            require(record.is_file() and not record.is_symlink(), 'Unexpected journal entry')
+            original[str(record.relative_to(probe))] = sha(record)
+    return original
+
+
 def download_paper(destination, evidence):
     headers = {'User-Agent': 'GalactifunNativeOverflowValidation/1.0 (https://github.com/wickidcow/SF_Galactifun)'}
     with urlopen(Request('https://fill.papermc.io/v3/projects/paper/versions/26.3/builds', headers=headers), timeout=45) as response:
@@ -278,7 +300,10 @@ def main():
     parser.add_argument('--source-tree')
     parser.add_argument('--addon-sha256')
     parser.add_argument('--require-clean-runtime', action='store_true')
+    parser.add_argument('--abrupt-after-save', action='store_true')
     args = parser.parse_args()
+    require(not args.abrupt_after_save or (os.name == 'posix' and args.mode == 'fixed' and args.source_commit is not None and args.require_clean_runtime),
+            'Abrupt lane requires POSIX exact-source strict fixed validation')
     work = args.work.resolve()
     require(not work.exists(), 'Refusing to reuse an old run directory')
     work.mkdir(parents=True)
@@ -377,6 +402,9 @@ def main():
     command = [str(args.java_home / 'bin/java'), '-Xms512M', '-Xmx2G', '-Dgalactifun.overflow.mode=' + args.mode,
                '-jar', str(args.paper.resolve()), 'nogui']
     process = None
+    abrupt = None
+    names = ('journal_success', 'journal_cancel', 'journal_outcome_conflict')
+    probe = plugins / 'NativeRocketOverflowProbe'
     ACTIVE_PHASE = 'native-runtime'
     with log_path.open('wb') as log:
         try:
@@ -387,7 +415,33 @@ def main():
                 if marker in output or 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' in output:
                     break
                 time.sleep(0.5)
-            if process.poll() is None:
+            if args.abrupt_after_save:
+                require(process.poll() is None and output.count(marker) == 1
+                        and 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' not in output,
+                        'Cannot kill before all native transfer observations complete')
+                pre_kill = saved_receipt_hashes(probe, names)
+                require('Saved the game' not in output, 'Unexpected prior save acknowledgement')
+                process.stdin.write(b'save-all flush\n')
+                process.stdin.flush()
+                deadline = time.monotonic() + 90
+                while process.poll() is None and time.monotonic() < deadline:
+                    output = log_path.read_text(errors='replace')
+                    if 'Saved the game' in output:
+                        break
+                    time.sleep(0.2)
+                require(process.poll() is None and output.count('Saved the game') == 1,
+                        'Native save-all flush not acknowledged while process alive')
+                require(saved_receipt_hashes(probe, names) == pre_kill,
+                        'Original receipts changed during explicit save')
+                process.kill()
+                process.wait(timeout=15)
+                validate_abrupt_exit(process.returncode, log_path.read_text(errors='replace'), marker)
+                require(saved_receipt_hashes(probe, names) == pre_kill, 'Receipts changed across kill')
+                abrupt = {'signal': 'SIGKILL', 'process_exit': process.returncode,
+                          'save_acknowledged': True, 'graceful_stop_requested': False,
+                          'before_kill_receipts': pre_kill, 'log_sha256': sha(log_path)}
+                (evidence / 'abrupt-exit.json').write_text(json.dumps(abrupt, indent=2) + '\n')
+            elif process.poll() is None:
                 process.stdin.write(b'stop\n')
                 process.stdin.flush()
                 try: process.wait(timeout=60)
@@ -400,7 +454,11 @@ def main():
                 process.kill()
                 process.wait(timeout=15)
     output = log_path.read_text(errors='replace')
-    require(process.returncode == 0, 'Native server exit was nonzero')
+    if args.abrupt_after_save:
+        validate_abrupt_exit(process.returncode, output, marker)
+        require(abrupt is not None, 'Missing abrupt exit evidence')
+    else:
+        require(process.returncode == 0, 'Native server exit was nonzero')
     require(output.count(marker) == 1 and 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' not in output,
             'Native fixture incomplete; original full log/world retained')
     ACTIVE_PHASE = 'full-log-review'
@@ -415,21 +473,15 @@ def main():
             and environment['addon']['version'] == '1.0.11' and environment['core']['version'] == '4.1.83'
             and environment['paper'] == '26.3-273-f9a9898 (MC: 26.3)', 'Actual native environment/input mismatch')
     require(all(sha(source / name) == expected for name, expected in freeze['sources'].items()), 'Source changed after freeze')
+    initial_exit = process.returncode
     restart = None
     # Only the exact clean-source fixed lane uses the new saved-world gate.
     # Historical baseline/candidate receipts and the original first-boot gate are unchanged.
     if args.mode == 'fixed' and args.source_commit is not None:
         ACTIVE_PHASE = 'saved-world-restart'
-        probe = plugins / 'NativeRocketOverflowProbe'
-        names = ('journal_success', 'journal_cancel', 'journal_outcome_conflict')
-        original = {}
-        for name in names:
-            before = probe / (name + '-saved-before.json')
-            require(before.is_file(), 'Missing initial saved-state receipt: ' + name)
-            original[str(before.relative_to(probe))] = sha(before)
-            for record in sorted((probe / name).iterdir()):
-                require(record.is_file() and not record.is_symlink(), 'Unexpected journal entry')
-                original[str(record.relative_to(probe))] = sha(record)
+        original = saved_receipt_hashes(probe, names)
+        if abrupt is not None:
+            require(original == abrupt['before_kill_receipts'], 'Pre-kill receipts differ before reopening')
         restart_log = evidence / 'restart-server.log'
         restart_marker = 'NATIVE_RECOVERY_SAVED_WORLD_COMPLETE cases=3'
         restart_command = command[:3] + ['-Dgalactifun.overflow.restart=true'] + command[3:]
@@ -487,11 +539,13 @@ def main():
         restart = {'cases': list(names), 'process_exit': process.returncode,
                    'log_sha256': sha(restart_log), 'log_review': restart_logs,
                    'original_receipts': original, 'observed_receipts': actual,
-                   'scope': 'normal stopped-world restart; full typed NBT equality, raw receipts retained; controlled overflow and foreign entity UUID/item persistence; no abrupt crash, pickup, despawn or automatic recovery claim'}
+                   'scope': ('external SIGKILL after acknowledged save-all flush; ' if abrupt else 'normal stopped-world restart; ')
+                            + 'full typed NBT equality, raw receipts retained; controlled overflow and foreign entity UUID/item persistence; no pre-save crash, pickup, despawn or automatic recovery claim'}
         (evidence / 'saved-world-restart-review.json').write_text(json.dumps(restart, indent=2) + '\n')
     ACTIVE_PHASE = 'independent-native-oracle'
     result = (reader.review if args.mode == 'baseline' else reader.review_fixed)(plugins / 'NativeRocketOverflowProbe')
-    result.update({'inputs': freeze, 'process_exit': 0, 'full_log_sha256': sha(log_path),
+    result.update({'inputs': freeze, 'process_exit': initial_exit, 'full_log_sha256': sha(log_path),
+                   'abrupt_exit': abrupt,
                    'saved_world_restart': restart,
                    'helper_sha256': sha(plugins / 'NativeRocketOverflowProbe.jar'), 'log_review': logs,
                    'saved_world_and_database_retained': True})

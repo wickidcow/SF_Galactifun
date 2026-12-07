@@ -162,6 +162,21 @@ def controls(proof, log, evidence):
         rejects("saved overflow admission removed",
                 lambda: runner.verify_saved_overflow_journal(target, before, "journal_success"))
 
+    # These controls test the independent exit oracle only; real abrupt native
+    # evidence is produced by the separate clean-source CI lane.
+    marker = 'NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=20 actualFinishLaunch=true'
+    abrupt_log = marker + '\nSaved the game\n'
+    runner.validate_abrupt_exit(-9, abrupt_log, marker)
+    for label, code, log in (
+        ('graceful exit is not an abrupt crash', 0, abrupt_log),
+        ('missing save acknowledgement', -9, marker),
+        ('save acknowledgement precedes transfer', -9, 'Saved the game\n' + marker),
+        ('duplicate save acknowledgement', -9, abrupt_log + 'Saved the game\n'),
+        ('graceful shutdown before kill', -9, abrupt_log + 'Stopping server\n'),
+        ('incomplete fixture before kill', -9, abrupt_log + 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE\n'),
+    ):
+        rejects(label, lambda: runner.validate_abrupt_exit(code, log, marker))
+
     log_mutations = {
         "wrong declared transaction cause": full_log.replace(
             "Caused by: java.lang.IllegalStateException: Native overflow item was not admitted exactly",
