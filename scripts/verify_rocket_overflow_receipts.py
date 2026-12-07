@@ -231,7 +231,7 @@ def verify_recovery_record(root, row):
             and hashlib.sha256(image).hexdigest() == capture.get("sha256"), "Recovery image differs")
     require(filename == "_".join(map(str, source)) + ".pending", "Recovery source filename differs")
     stream, take, integer, blob, site = decoder(image)
-    require(integer() == 0x47464931, "Wrong recovery image version")
+    require(integer() == 0x47464932, "Native recovery must capture explicit retained payload")
     block_images = [blob(), blob(), blob()]
 
     def block_image(data):
@@ -293,8 +293,11 @@ def verify_recovery_record(root, row):
     indexed(row["expectedDelivery"][:27], 27)
     leftovers = stacks(row["expectedDelivery"][27:])
     require(integer() == len(leftovers) == capture.get("overflow") == 11, "Recovery overflow count differs")
-    require(all(blob() == item for item in leftovers) and stream.read(1) == b"",
-            "Recovery overflow or trailing bytes differ")
+    require(all(blob() == item for item in leftovers), "Recovery overflow bytes differ")
+    retained = stacks(row["expectedDelivery"][:2])
+    require(integer() == len(retained) == 2 and all(blob() == item for item in retained),
+            "Recovery retained fuel or rocket bytes differ")
+    require(stream.read(1) == b"", "Trailing recovery image bytes")
     require(capture.get("cargoSlots") == 36 and capture.get("landingSlots") == 27, "Recovery capture dimensions differ")
     observed = capture.get("overflowEvidence", [])
     require(len(observed) == 2, "Missing native overflow identity witnesses")

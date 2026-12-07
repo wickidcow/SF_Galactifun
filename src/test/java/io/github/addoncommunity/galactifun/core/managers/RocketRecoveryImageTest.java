@@ -51,6 +51,43 @@ class RocketRecoveryImageTest {
     }
 
     @Test
+    void retainedPayloadIsExplicitExactAndVersioned() throws Exception {
+        byte[] first = {1, 2, 3};
+        byte[] second = {4, 5};
+        Image current = new Image(payload, payload, payload, cargo, before, after, List.of(payload),
+                java.util.Optional.of(List.of(first, second)));
+        byte[] encoded = RocketRecoveryImage.encode(current);
+        assertEquals(0x47464932, ByteBuffer.wrap(encoded).getInt());
+        first[0] = 99;
+        current.retainedPayload().orElseThrow().getFirst()[0] = 88;
+        assertArrayEquals(encoded, RocketRecoveryImage.encode(current));
+        Image decoded = RocketRecoveryImage.decode(encoded);
+        assertArrayEquals(new byte[] {1, 2, 3}, decoded.retainedPayload().orElseThrow().get(0));
+        assertArrayEquals(second, decoded.retainedPayload().orElseThrow().get(1));
+        assertArrayEquals(encoded, RocketRecoveryImage.encode(decoded));
+        assertEquals(1, RocketRecoveryImage.plannedOverflowCount(encoded));
+        assertThrows(IOException.class, () -> RocketRecoveryImage.decode(Arrays.copyOf(encoded, encoded.length - 1)));
+        assertThrows(IllegalArgumentException.class, () -> new Image(payload, payload, payload, cargo, before, after,
+                List.of(), java.util.Optional.of(List.of(new byte[0]))));
+        assertThrows(IllegalArgumentException.class, () -> new Image(payload, payload, payload, cargo, before, after,
+                List.of(), java.util.Optional.of(Collections.nCopies(1025, new byte[] {1}))));
+        assertThrows(IllegalArgumentException.class, () -> new Image(payload, payload, payload, cargo, before, after,
+                List.of(), java.util.Optional.of(Collections.nCopies(1024, new byte[32768]))));
+        byte[] legacy = RocketRecoveryImage.encode(image());
+        assertEquals(0x47464931, ByteBuffer.wrap(legacy).getInt());
+        assertTrue(RocketRecoveryImage.decode(legacy).retainedPayload().isEmpty());
+        assertArrayEquals(legacy, RocketRecoveryImage.encode(RocketRecoveryImage.decode(legacy)));
+        Image explicitEmpty = new Image(payload, payload, payload, cargo, before, after, List.of(),
+                java.util.Optional.of(List.of()));
+        assertTrue(RocketRecoveryImage.decode(RocketRecoveryImage.encode(explicitEmpty)).retainedPayload().orElseThrow().isEmpty());
+        Site source = new Site(UUID.randomUUID(), -12, 80, 34);
+        Site target = new Site(UUID.randomUUID(), 56, 80, -78);
+        var journal = new RocketRecoveryJournal(directory);
+        journal.prepare(new Receipt(source, target, UUID.randomUUID(), encoded));
+        assertArrayEquals(encoded, new RocketRecoveryJournal(directory).readPending(source).image());
+    }
+
+    @Test
     void rejectsEveryTruncatedPrefixAndInvalidLengths() throws Exception {
         byte[] bytes = RocketRecoveryImage.encode(image());
         for (int length = 0; length < bytes.length; length++) {

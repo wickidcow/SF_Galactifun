@@ -157,6 +157,11 @@ def controls(proof, log, evidence):
     runner.verify_saved_state(changed, copy.deepcopy(changed), "journal_success")
     rejects("matching saved images use wrong planned overflow stack",
             lambda: runner.verify_saved_overflow_journal(proof / "journal_success", changed, "journal_success"))
+    changed = copy.deepcopy(before)
+    changed["retainedPayload"].reverse()
+    runner.verify_saved_state(changed, copy.deepcopy(changed), "journal_success")
+    rejects("matching saved snapshots substitute retained payload order",
+            lambda: runner.verify_saved_overflow_journal(proof / "journal_success", changed, "journal_success"))
     rolled_before, rolled_after = saved["journal_cancel"]
     changed = copy.deepcopy(rolled_after)
     changed["overflowEntities"][0]["stack"] = copy.deepcopy(before["overflowEntities"][0]["stack"])

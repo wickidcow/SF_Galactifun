@@ -95,12 +95,12 @@ public final class RocketCargoTransfer {
         try {
             source = new SourceSnapshot(rocket);
             cargo = LaunchPadCore.snapshotVisibleCargo(rocket);
-            List<ItemStack> delivery = new ArrayList<>();
-            retainedPayload.forEach(item -> delivery.add(item.clone()));
+            List<ItemStack> retained = retainedPayload.stream().map(ItemStack::clone).toList();
+            List<ItemStack> delivery = new ArrayList<>(retained);
             delivery.addAll(cargo.items());
             landing = new LandingPlan(destination, delivery, landingBlock);
             if (journal != null) {
-                byte[] image = capturePreparedImage(rocket, landingBlock, destination, source, cargo, landing);
+                byte[] image = capturePreparedImage(rocket, landingBlock, destination, source, cargo, landing, retained);
                 var receipt = new RocketRecoveryJournal.Receipt(site(rocket), site(landingBlock), UUID.randomUUID(), image);
                 journal.prepare(receipt);
                 recovery = new Recovery(journal, receipt);
@@ -217,16 +217,16 @@ public final class RocketCargoTransfer {
         if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("Recovery capture requires the Paper owner thread");
         SourceSnapshot source = new SourceSnapshot(rocket);
         LaunchPadCore.CargoSnapshot cargo = LaunchPadCore.snapshotVisibleCargo(rocket);
-        List<ItemStack> delivery = new ArrayList<>();
-        retainedPayload.forEach(item -> delivery.add(item.clone()));
+        List<ItemStack> retained = retainedPayload.stream().map(ItemStack::clone).toList();
+        List<ItemStack> delivery = new ArrayList<>(retained);
         delivery.addAll(cargo.items());
         LandingPlan landing = new LandingPlan(destination, delivery, landingBlock);
-        return capturePreparedImage(rocket, landingBlock, destination, source, cargo, landing);
+        return capturePreparedImage(rocket, landingBlock, destination, source, cargo, landing, retained);
     }
 
     private static byte[] capturePreparedImage(Block rocket, Block landingBlock, Inventory destination,
                                                SourceSnapshot source, LaunchPadCore.CargoSnapshot cargo,
-                                               LandingPlan landing) throws IOException {
+                                               LandingPlan landing, List<ItemStack> retained) throws IOException {
         Block pad = rocket.getRelative(BlockFace.DOWN);
         ItemStack visual = new ItemStack(source.skull.getType());
         if (source.skull.getProfile() != null) {
@@ -238,7 +238,8 @@ public final class RocketCargoTransfer {
         byte[] landingImage = captureLandingImage(landingBlock);
         var image = new RocketRecoveryImage.Image(sourceImage, padImage, landingImage, cargo.recoverySlots(),
                 indexed(landing.before), indexed(landing.after),
-                landing.leftovers.stream().map(RocketCargoTransfer::itemBytes).toList());
+                landing.leftovers.stream().map(RocketCargoTransfer::itemBytes).toList(),
+                java.util.Optional.of(retained.stream().map(RocketCargoTransfer::itemBytes).toList()));
         if (!source.matches() || !landing.attached() || !cargo.matchesPrepared()) {
             throw new IllegalStateException("Recovery capture changed during preparation");
         }

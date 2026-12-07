@@ -161,7 +161,7 @@ def verify_saved_overflow_journal(directory, snapshot, name):
     image = blob()
     require(not stream.read(1), 'Trailing saved pending receipt')
     stream, take, integer, blob = decode(image)
-    require(integer() == 0x47464931, 'Invalid saved image version')
+    require(integer() == 0x47464932, 'Saved image missing explicit retained payload')
     for _ in range(3):
         blob()
     for expected in (36, 27, 27):
@@ -171,6 +171,12 @@ def verify_saved_overflow_journal(directory, snapshot, name):
             blob()
     require(integer() == 11, 'Invalid saved overflow plan count')
     planned = [blob() for _ in range(11)]
+    require(integer() == 2, 'Invalid saved retained payload count')
+    retained = [blob() for _ in range(2)]
+    require(retained == [base64.b64decode(item, validate=True) for item in snapshot['retainedPayload']],
+            'Saved retained payload differs from original native witness')
+    for item in retained:
+        reader.nbt(item)
     require(not stream.read(1), 'Trailing saved image')
     prefix = pending[0].name.removesuffix('.pending') + '_' + attempt + '_overflow_'
     expected_files = set()

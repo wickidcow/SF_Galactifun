@@ -651,6 +651,11 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             }
             stabilizeFixtureItem(foreign);
             var snapshot = recoverySnapshot(name, rocket, destination, menu);
+            var payloadWitness = delivery.subList(0, 2).stream().map(ItemStack::serializeAsBytes)
+                    .map(Base64.getEncoder()::encodeToString).toList();
+            if (!payloadWitness.equals(retainedPayloadWitness(loader, prepared)))
+                throw new AssertionError("Journal retained payload differs from original delivery");
+            snapshot.put("retainedPayload", payloadWitness);
             snapshot.put("overflowEntities", recoveryEntities(name, rocket.getWorld(), receipt, reopened, loader));
             snapshot.put("foreignEntity", savedForeignEntity(rocket.getWorld(), foreign.getUniqueId(), name));
             write(name + "-saved-before.json", snapshot);
@@ -743,6 +748,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                         Map<String, Object> actual = recoverySnapshot(name, rocket, destination, menu);
                         var before = com.google.gson.JsonParser.parseString(Files.readString(getDataFolder().toPath().resolve(name + "-saved-before.json")));
                         UUID foreignId = UUID.fromString(before.getAsJsonObject().getAsJsonObject("foreignEntity").get("uuid").getAsString());
+                        actual.put("retainedPayload", retainedPayloadWitness(loader, prepared));
                         actual.put("overflowEntities", recoveryEntities(name, world, receipt, journal, loader));
                         actual.put("foreignEntity", savedForeignEntity(world, foreignId, name));
                         write(name + "-saved-after.json", actual);
@@ -826,6 +832,14 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                 || !name.equals(actual.getItemMeta().getPersistentDataContainer().get(key("foreign"), PersistentDataType.STRING)))
             throw new AssertionError("Foreign saved entity changed: " + name);
         return Map.of("uuid", id.toString(), "world", world.getUID().toString(), "stack", stack(actual));
+    }
+
+    private static List<String> retainedPayloadWitness(ClassLoader loader, byte[] prepared) throws Exception {
+        Class<?> codec = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage");
+        Object image = codec.getMethod("decode", byte[].class).invoke(null, prepared);
+        var retained = (java.util.Optional<?>) image.getClass().getMethod("retainedPayload").invoke(image);
+        List<?> items = (List<?>) retained.orElseThrow();
+        return items.stream().map(item -> Base64.getEncoder().encodeToString((byte[]) item)).toList();
     }
 
     private List<Map<String, Object>> recoveryEntities(String name, World world, Object receipt,
@@ -1030,6 +1044,9 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         Object image = codec.getMethod("decode", byte[].class).invoke(null, bytes);
         byte[] roundtrip = (byte[]) codec.getMethod("encode", image.getClass()).invoke(null, image);
         if (!Arrays.equals(bytes, roundtrip)) throw new AssertionError("Recovery image round trip changed");
+        if (!retainedPayloadWitness(loader, bytes).equals(retained.stream().map(ItemStack::serializeAsBytes)
+                .map(Base64.getEncoder()::encodeToString).toList()))
+            throw new AssertionError("Recovery retained payload bytes differ");
         var controller = Slimefun.getDatabaseManager().getBlockDataController();
         Skull skull = (Skull) rocket.getState();
         ItemStack visual = new ItemStack(skull.getType());
