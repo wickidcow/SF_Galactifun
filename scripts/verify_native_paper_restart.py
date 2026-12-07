@@ -168,7 +168,7 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
     if "NATIVE_RESTART_MENU_READINESS_FAIL" in output:
         raise RuntimeError(f"Native restart menus were not ready on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if cycle == 2 and (output.count("NATIVE_RESTART_MENU_WINDOW dataLoaded=true menuPresent=false") != 1
-                      or output.count("NATIVE_RESTART_MENUS_READY pads=13 controlledWindowObserved=true fuel=LAVA_BUCKET:1:") != 1):
+                      or output.count("NATIVE_RESTART_MENUS_READY pads=15 controlledWindowObserved=true fuel=LAVA_BUCKET:1:") != 1):
         raise RuntimeError("Native loaded-flag/menu-publication window was not characterized")
     if "NATIVE_ALIEN_POLICY_FAIL" in output or "NATIVE_ALIEN_POLICY_PASS" not in output:
         raise RuntimeError(f"Real native Martian/Titan King distance policy failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))

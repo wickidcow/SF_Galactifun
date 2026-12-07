@@ -87,7 +87,7 @@ public final class NativeAlienProbe extends JavaPlugin {
             if (readinessData == null || !READINESS_ID.equals(readinessData.getSfId()))
                 throw new AssertionError("Saved readiness control is missing");
             controller.loadBlockDataAsync(readinessData, null);
-            for (int i = 0; i < 13; i++) {
+            for (int i = 0; i < 15; i++) {
                 Location location = i < 5 ? new Location(world, 32 + 16 * i, y, 32)
                         : new Location(world, 512 + 16 * (i - 5), y, 64);
                 location.getChunk().addPluginChunkTicket(this);
@@ -127,7 +127,7 @@ public final class NativeAlienProbe extends JavaPlugin {
             ItemStack fuel = readinessData.getBlockMenu().getItemInSlot(49);
             if (!exact(new ItemStack(Material.LAVA_BUCKET), fuel))
                 throw new AssertionError("Readiness control restored different fuel: " + itemReceipt(fuel));
-            getLogger().info("NATIVE_RESTART_MENUS_READY pads=13 controlledWindowObserved=true fuel=" + itemReceipt(fuel));
+            getLogger().info("NATIVE_RESTART_MENUS_READY pads=15 controlledWindowObserved=true fuel=" + itemReceipt(fuel));
             verify();
         } catch (Throwable failure) {
             failRestartMenus(failure);
