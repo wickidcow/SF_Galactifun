@@ -752,7 +752,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         item.setPickupDelay(32767);
     }
 
-    private static Map<String, Object> savedForeignEntity(World world, UUID id, String name) {
+    private Map<String, Object> savedForeignEntity(World world, UUID id, String name) {
         if (!(world.getEntity(id) instanceof Item item) || !item.isValid() || item.isDead()
                 || !item.getWorld().getUID().equals(world.getUID()))
             throw new AssertionError("Foreign saved entity missing: " + name);
@@ -763,7 +763,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         return Map.of("uuid", id.toString(), "world", world.getUID().toString(), "stack", stack(actual));
     }
 
-    private static List<Map<String, Object>> recoveryEntities(String name, World world, Object receipt,
+    private List<Map<String, Object>> recoveryEntities(String name, World world, Object receipt,
                                                                Object journal, ClassLoader loader) throws Exception {
         Class<?> imageType = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage");
         Object image = imageType.getMethod("decode", byte[].class)
