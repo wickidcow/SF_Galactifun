@@ -61,7 +61,7 @@ def verify_journal_release_receipts(rows):
                     and row.get('destinationUnchanged') is True, 'Shared destination refusal mutated state')
 
 
-def verify_saved_state(before, after, name):
+def verify_saved_state(before, after, name, *, mid_transfer=False):
     """Compare native item contents, not GZIP bytes or unordered NBT compound order.
     Original receipt and journal bytes remain independently hash-pinned.
     """
@@ -109,7 +109,7 @@ def verify_saved_state(before, after, name):
         require(set(x) == {'index', 'uuid', 'world', 'admitted', 'stack'} and
                 x['index'] == index and x['uuid'] not in ids and x['world'] == a['world'] and
                 x['admitted'] is (not rollback or index == 0) and
-                (x['stack'] is None) is rollback, 'Saved overflow shape differs: ' + name)
+                (x['stack'] is None) is (rollback or mid_transfer), 'Saved overflow shape differs: ' + name)
         ids.add(x['uuid'])
         entity(x, y, name + '/overflow/' + str(index))
     foreign_a, foreign_b = a.pop('foreignEntity'), b.pop('foreignEntity')
@@ -379,7 +379,10 @@ def main():
     parser.add_argument('--addon-sha256')
     parser.add_argument('--require-clean-runtime', action='store_true')
     parser.add_argument('--abrupt-after-save', action='store_true')
+    parser.add_argument('--mid-transfer', action='store_true')
     args = parser.parse_args()
+    require(not args.mid_transfer or args.abrupt_after_save,
+            'Mid-transfer lane requires the strict abrupt-save harness')
     require(not args.abrupt_after_save or (os.name == 'posix' and args.mode == 'fixed' and args.source_commit is not None and args.require_clean_runtime),
             'Abrupt lane requires POSIX exact-source strict fixed validation')
     work = args.work.resolve()
@@ -479,8 +482,11 @@ def main():
     marker = f'NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases={len(cases)} actualFinishLaunch=true'
     command = [str(args.java_home / 'bin/java'), '-Xms512M', '-Xmx2G', '-Dgalactifun.overflow.mode=' + args.mode,
                '-jar', str(args.paper.resolve()), 'nogui']
+    if args.mid_transfer:
+        command.insert(3, '-Dgalactifun.overflow.midTransfer=true')
     process = None
     abrupt = None
+    mid_transfer = None
     names = ('journal_success', 'journal_cancel', 'journal_outcome_conflict')
     probe = plugins / 'NativeRocketOverflowProbe'
     ACTIVE_PHASE = 'native-runtime'
@@ -511,9 +517,36 @@ def main():
                         'Native save-all flush not acknowledged while process alive')
                 require(saved_receipt_hashes(probe, names) == pre_kill,
                         'Original receipts changed during explicit save')
+                if args.mid_transfer:
+                    pre = probe / 'journal_mid_transfer-pre-save.json'
+                    directory = probe / 'journal_mid_transfer'
+                    require(pre.is_file() and not list(directory.iterdir()),
+                            'Missing untouched pre-transfer fixture')
+                    pre_sha = sha(pre)
+                    (probe / 'mid-transfer-start').touch(exist_ok=False)
+                    deadline = time.monotonic() + 20
+                    while process.poll() is None and time.monotonic() < deadline:
+                        output = log_path.read_text(errors='replace')
+                        if 'NATIVE_MID_TRANSFER_KILL_BOUNDARY' in output or 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' in output:
+                            break
+                        time.sleep(0.05)
+                    require(process.poll() is None and output.count('NATIVE_MID_TRANSFER_KILL_BOUNDARY') == 1
+                            and output.index('Saved the game') < output.index('NATIVE_MID_TRANSFER_KILL_BOUNDARY')
+                            and 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' not in output,
+                            'Actual in-flight native transfer boundary not reached')
+                    boundary = probe / 'journal_mid_transfer-boundary.json'
+                    require(boundary.is_file() and sha(pre) == pre_sha, 'Original crash witness missing or changed')
+                    record_hashes = {p.name: sha(p) for p in directory.iterdir()}
+                    require(len(record_hashes) == 23 and not any(n.endswith('.outcome') for n in record_hashes),
+                            'In-flight receipt must have one pending and 22 overflow records, no outcome')
+                    mid_transfer = {'pre_sha256': pre_sha, 'boundary_sha256': sha(boundary),
+                                    'journal': record_hashes, 'boundary': 'after all native admissions, before source removal',
+                                    'no_post_transfer_save': True}
                 process.kill()
                 process.wait(timeout=15)
                 validate_abrupt_exit(process.returncode, log_path.read_text(errors='replace'), marker)
+                if mid_transfer is not None:
+                    (evidence / 'mid-transfer-kill.json').write_text(json.dumps(mid_transfer, indent=2) + '\\n')
                 require(saved_receipt_hashes(probe, names) == pre_kill, 'Receipts changed across kill')
                 abrupt = {'signal': 'SIGKILL', 'process_exit': process.returncode,
                           'save_acknowledged': True, 'graceful_stop_requested': False,
@@ -621,17 +654,52 @@ def main():
         require((plugins / 'Galactifun/stargates.yml').read_bytes() == gates, 'Saved gate bytes changed on restart')
         require(all(sha(probe / (name + '.json')) == digest for name, digest in release_receipt_hashes.items()),
                 'Original journal release authority receipts changed on restart')
+        if args.mid_transfer:
+            require(mid_transfer is not None and output.count('NATIVE_MID_TRANSFER_RESTART_VERIFIED') == 1,
+                    'Missing native mid-transfer restart witness')
+            name = 'journal_mid_transfer'
+            pre_path = probe / (name + '-pre-save.json')
+            boundary_path = probe / (name + '-boundary.json')
+            after_path = probe / (name + '-saved-after.json')
+            require(sha(pre_path) == mid_transfer['pre_sha256'] and sha(boundary_path) == mid_transfer['boundary_sha256'],
+                    'Original mid-transfer evidence changed on restart')
+            pre, boundary, after = (json.loads(p.read_text()) for p in (pre_path, boundary_path, after_path))
+            require(boundary['journal'] == mid_transfer['journal'] ==
+                    {p.name: sha(p) for p in (probe / name).iterdir()},
+                    'In-flight journal changed on restart')
+            verify_saved_overflow_journal(probe / name, boundary, name)
+            require(len(boundary['overflowEntities']) == 11 and all(r['admitted'] and r['stack'] is not None
+                    for r in boundary['overflowEntities']), 'Incomplete live native overflow evidence')
+            require(all(x is None for x in boundary['cargo']) and all(x is not None for x in boundary['landingSlots'])
+                    and all(x is not None for x in pre['cargo']) and all(x is None for x in pre['landingSlots']),
+                    'Incorrect physical pre-save or in-flight evidence')
+            # Expected saved physical state comes only from the original pre-save
+            # witness; expected journal and admitted UUIDs come from the later
+            # in-flight boundary. No fabricated pre-save journal or world state.
+            expected = dict(pre)
+            expected['journal'] = boundary['journal']
+            expected['retainedPayload'] = boundary['retainedPayload']
+            expected['overflowEntities'] = [dict(row, stack=None) for row in boundary['overflowEntities']]
+            verify_saved_state(expected, after, name, mid_transfer=True)
+            require(json.loads((probe / (name + '-loaded-drops.json')).read_text()) == []
+                    and json.loads((probe / (name + '-slot-states.json')).read_text()) ==
+                    {'cargo': 'BEFORE_ONLY', 'landing': 'BEFORE_ONLY'}, 'Saved in-flight state differs')
+            mid_transfer['restart_sha256'] = sha(after_path)
+            mid_transfer['scope'] = 'pre-transfer save, external kill before source removal; no replay, refund or release authority'
+            (evidence / 'mid-transfer-review.json').write_text(json.dumps(mid_transfer, indent=2) + '\\n')
         restart = {'cases': list(names), 'process_exit': process.returncode,
                    'journal_release_receipts': release_receipt_hashes,
                    'log_sha256': sha(restart_log), 'log_review': restart_logs,
                    'original_receipts': original, 'observed_receipts': actual,
                    'scope': ('external SIGKILL after acknowledged save-all flush; ' if abrupt else 'normal stopped-world restart; ')
-                            + 'full typed NBT equality, raw receipts retained; controlled overflow and foreign entity UUID/item persistence; no pre-save crash, pickup, despawn or automatic recovery claim'}
+                            + 'full typed NBT equality, raw receipts retained; controlled overflow and foreign entity UUID/item persistence; no pickup, despawn or automatic recovery claim; '
+                            + ('separate in-flight boundary qualified in mid-transfer-review.json' if args.mid_transfer else 'no pre-save crash claim')}
         (evidence / 'saved-world-restart-review.json').write_text(json.dumps(restart, indent=2) + '\n')
     ACTIVE_PHASE = 'independent-native-oracle'
     result = (reader.review if args.mode == 'baseline' else reader.review_fixed)(plugins / 'NativeRocketOverflowProbe')
     result.update({'inputs': freeze, 'process_exit': initial_exit, 'full_log_sha256': sha(log_path),
                    'abrupt_exit': abrupt,
+                   'mid_transfer': mid_transfer,
                    'saved_world_restart': restart,
                    'direct_inventory_receipts': direct_inventory,
                    'helper_sha256': sha(plugins / 'NativeRocketOverflowProbe.jar'), 'log_review': logs,

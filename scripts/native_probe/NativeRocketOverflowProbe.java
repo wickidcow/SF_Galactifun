@@ -163,6 +163,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             if (!System.getProperty("galactifun.overflow.mode", "fixed").equals("baseline")) {
                 scheduled.addAll(List.of("journal_success", "journal_shared_destination", "journal_cancel", "journal_outcome_conflict",
                         "direct_success", "direct_cargo_conflict", "direct_source_conflict"));
+                if (Boolean.getBoolean("galactifun.overflow.midTransfer")) scheduled.add("journal_mid_transfer");
             }
             runNextCase(addon, world, List.copyOf(scheduled), cases.size(), 0);
         } catch (Throwable failure) {
@@ -179,7 +180,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                 // All observations are durable on disk. Release only the probe's own
                 // tickets; give the normal chunk/tick queue time to drain before the
                 // harness observes completion and sends stop. Do not change watchdogs.
-                world.removePluginChunkTickets(this);
+                if (!Boolean.getBoolean("galactifun.overflow.midTransfer")) world.removePluginChunkTickets(this);
                 Bukkit.getScheduler().runTaskLater(this, () ->
                         getLogger().info("NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=" + productionCount + " actualFinishLaunch=true"), 40L);
                 return;
@@ -360,6 +361,10 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         row.put("expectedDelivery", expectedDelivery.stream().map(NativeRocketOverflowProbe::stack).toList());
         if (name.equals("journal_shared_destination")) {
             verifySharedJournalDestination(loader, rocket, menu, cargo, expectedDelivery, foreignEntity);
+            return;
+        }
+        if (name.equals("journal_mid_transfer")) {
+            stageMidTransfer(loader, name, rocket, destination, inventory, menu, expectedDelivery, foreignEntity);
             return;
         }
         if (name.startsWith("journal_")) {
@@ -666,6 +671,193 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         }
     }
 
+    // Test-only external kill boundary. The real transfer owns its journal and
+    // physical mutations; the proxy stops just before actual source removal,
+    // after all native drop admissions. No production crash hook is added.
+    private void stageMidTransfer(ClassLoader loader, String name, Block rocket, Block destination,
+                                  Inventory inventory, me.mrCookieSlime.Slimefun.api.inventory.BlockMenu menu,
+                                  List<ItemStack> delivery, Item foreign) throws Exception {
+        Class<?> journalType = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryJournal");
+        Class<?> siteType = loader.loadClass(journalType.getName() + "$Site");
+        Class<?> receiptType = loader.loadClass(journalType.getName() + "$Receipt");
+        Class<?> transferType = loader.loadClass("io.github.addoncommunity.galactifun.util.RocketCargoTransfer");
+        var transfer = transferType.getDeclaredMethod("transferWithRecovery", Block.class, Block.class, Inventory.class, List.class, journalType);
+        transfer.setAccessible(true);
+        Path directory = getDataFolder().toPath().resolve(name);
+        Object journal = journalType.getConstructor(Path.class).newInstance(directory);
+        if (!journalDigests(directory).isEmpty()) throw new AssertionError("Fresh crash journal is not empty");
+        Object site = siteType.getConstructor(UUID.class, int.class, int.class, int.class)
+                .newInstance(rocket.getWorld().getUID(), rocket.getX(), rocket.getY(), rocket.getZ());
+        stabilizeFixtureItem(foreign);
+        var pre = recoverySnapshot(name, rocket, destination, menu);
+        pre.put("foreignEntity", savedForeignEntity(rocket.getWorld(), foreign.getUniqueId(), name));
+        write(name + "-pre-save.json", pre);
+        Path trigger = getDataFolder().toPath().resolve("mid-transfer-start");
+        Runnable start = () -> {
+            try {
+                if (!Bukkit.isPrimaryThread()) throw new AssertionError("Crash fixture requires owner thread");
+                activeCase = name;
+                cancelAt = 0;
+                spawnCount = 0;
+                events.clear();
+                seenEntities.clear();
+                spawnEvents.clear();
+                Block source = (Block) Proxy.newProxyInstance(Block.class.getClassLoader(), new Class<?>[] {Block.class}, (proxy, method, arguments) -> {
+                    if (method.getName().equals("setType") && arguments[0] == Material.AIR) {
+                        Object receipt = journalType.getMethod("readPending", siteType).invoke(journal, site);
+                        var outcome = (java.util.Optional<?>) journalType.getMethod("readOutcome", receiptType).invoke(journal, receipt);
+                        if (outcome.isPresent() || !rocket.getType().equals(Material.PLAYER_HEAD)
+                                || spawnCount != 11 || !foreign.isValid())
+                            throw new AssertionError("Wrong pre-source-removal crash boundary");
+                        for (int i = 0; i < 36; i++) {
+                            ItemStack item = menu.getItemInSlot(i);
+                            if (item != null && !item.getType().isAir()) throw new AssertionError("Cargo debit incomplete at crash boundary");
+                        }
+                        for (int i = 0; i < inventory.getSize(); i++)
+                            if (!delivery.get(i).equals(inventory.getItem(i))) throw new AssertionError("Landing differs at crash boundary");
+                        byte[] prepared = (byte[]) receiptType.getMethod("image").invoke(receipt);
+                        var snapshot = recoverySnapshot(name, rocket, destination, menu);
+                        snapshot.put("retainedPayload", retainedPayloadWitness(loader, prepared));
+                        snapshot.put("overflowEntities", recoveryEntities(name, rocket.getWorld(), receipt, journal, loader));
+                        snapshot.put("foreignEntity", savedForeignEntity(rocket.getWorld(), foreign.getUniqueId(), name));
+                        write(name + "-boundary.json", snapshot);
+                        getLogger().info("NATIVE_MID_TRANSFER_KILL_BOUNDARY");
+                        // Parent process must SIGKILL while this real call is still
+                        // in progress. Never fall through to a successful transfer.
+                        Thread.sleep(15000);
+                        throw new AssertionError("External SIGKILL did not arrive at boundary");
+                    }
+                    try { return method.invoke(rocket, arguments); }
+                    catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+                });
+                transfer.invoke(null, source, destination, inventory, delivery.subList(0, 2), journal);
+                throw new AssertionError("Crash transfer returned without external kill");
+            } catch (Throwable failure) {
+                getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
+            }
+        };
+        awaitMidTransferTrigger(trigger, start, 2000);
+    }
+
+    private void awaitMidTransferTrigger(Path trigger, Runnable start, int ticksLeft) {
+        if (Files.exists(trigger)) {
+            start.run();
+        } else if (ticksLeft <= 0) {
+            getLogger().severe("NATIVE_OVERFLOW_FIXTURE_INCOMPLETE missing crash trigger");
+        } else {
+            Bukkit.getScheduler().runTaskLater(this, () -> awaitMidTransferTrigger(trigger, start, ticksLeft - 5), 5L);
+        }
+    }
+
+    // Restart without seeding or replay. Require the pre-transfer save to be
+    // intact; retain observations and fail the lane if independent stores
+    // persisted a mixed state. Pending evidence is never completion authority.
+    private void verifyMidTransferRestart(Plugin addon, World world, Runnable complete) {
+        int x = 2048 + 64 * 27;
+        String name = "journal_mid_transfer";
+        loadFixtureChunk(world, x >> 4, 256 >> 4, false, () ->
+                loadFixtureChunk(world, (x + 16) >> 4, 256 >> 4, false, () -> {
+                    try {
+                        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+                        Block pad = world.getBlockAt(x, 80, 256);
+                        Block rocket = pad.getRelative(BlockFace.UP);
+                        Block destination = pad.getRelative(BlockFace.EAST, 16);
+                        controller.getChunkData(pad.getChunk());
+                        var padData = controller.getBlockData(pad.getLocation());
+                        if (padData == null) throw new AssertionError("Saved crash pad absent");
+                        if (!padData.isDataLoaded()) controller.loadBlockData(padData);
+                        var sourceData = controller.getBlockData(rocket.getLocation());
+                        if (sourceData != null && !sourceData.isDataLoaded()) controller.loadBlockData(sourceData);
+                        var menu = padData.getBlockMenu();
+                        if (menu == null) throw new AssertionError("Saved crash menu absent");
+                        ClassLoader loader = addon.getClass().getClassLoader();
+                        Class<?> journalType = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryJournal");
+                        Class<?> siteType = loader.loadClass(journalType.getName() + "$Site");
+                        Class<?> receiptType = loader.loadClass(journalType.getName() + "$Receipt");
+                        Path directory = getDataFolder().toPath().resolve(name);
+                        Object journal = journalType.getConstructor(Path.class).newInstance(directory);
+                        var siteConstructor = siteType.getConstructor(UUID.class, int.class, int.class, int.class);
+                        Object sourceSite = siteConstructor.newInstance(world.getUID(), x, 81, 256);
+                        Object padSite = siteConstructor.newInstance(world.getUID(), x, 80, 256);
+                        Object landingSite = siteConstructor.newInstance(world.getUID(), x + 16, 80, 256);
+                        var records = journalDigests(directory);
+                        journalType.getMethod("inspectPending").invoke(journal);
+                        for (Object site : List.of(sourceSite, padSite, landingSite))
+                            if (!(boolean) journalType.getMethod("isReserved", siteType).invoke(journal, site))
+                                throw new AssertionError("Crash reservation lost");
+                        Object receipt = journalType.getMethod("readPending", siteType).invoke(journal, sourceSite);
+                        if (((java.util.Optional<?>) journalType.getMethod("readOutcome", receiptType).invoke(journal, receipt)).isPresent())
+                            throw new AssertionError("Unfinished crash has outcome");
+                        byte[] prepared = (byte[]) receiptType.getMethod("image").invoke(receipt);
+                        var actual = recoverySnapshot(name, rocket, destination, menu);
+                        actual.put("retainedPayload", retainedPayloadWitness(loader, prepared));
+                        var before = com.google.gson.JsonParser.parseString(Files.readString(
+                                getDataFolder().toPath().resolve(name + "-pre-save.json"))).getAsJsonObject();
+                        UUID foreignId = UUID.fromString(before.getAsJsonObject("foreignEntity").get("uuid").getAsString());
+                        actual.put("foreignEntity", savedForeignEntity(world, foreignId, name));
+                        List<?> evidence = (List<?>) journalType.getMethod("readOverflowEvidence", receiptType).invoke(journal, receipt);
+                        if (evidence.size() != 11) throw new AssertionError("Crash admission evidence lost");
+                        var observed = new ArrayList<Map<String, Object>>();
+                        for (int i = 0; i < evidence.size(); i++) {
+                            Object entry = evidence.get(i);
+                            UUID id = (UUID) entry.getClass().getMethod("entity").invoke(entry);
+                            UUID entityWorld = (UUID) entry.getClass().getMethod("world").invoke(entry);
+                            boolean admitted = (boolean) entry.getClass().getMethod("admitted").invoke(entry);
+                            if (!admitted || !entityWorld.equals(world.getUID())
+                                    || (int) entry.getClass().getMethod("index").invoke(entry) != i)
+                                throw new AssertionError("Crash admission identity differs");
+                            var row = new LinkedHashMap<String, Object>();
+                            row.put("index", i);
+                            row.put("uuid", id.toString());
+                            row.put("world", entityWorld.toString());
+                            row.put("admitted", admitted);
+                            var live = world.getEntity(id);
+                            row.put("stack", live instanceof Item item ? stack(item.getItemStack()) : null);
+                            observed.add(row);
+                        }
+                        actual.put("overflowEntities", observed);
+                        var extraEntities = new ArrayList<Map<String, Object>>();
+                        for (Item item : world.getEntitiesByClass(Item.class)) {
+                            var meta = item.getItemStack().getItemMeta();
+                            if (meta != null && name.equals(meta.getPersistentDataContainer().get(key("case"), PersistentDataType.STRING)))
+                                extraEntities.add(entity(item));
+                        }
+                        write(name + "-saved-after.json", actual);
+                        write(name + "-loaded-drops.json", extraEntities);
+                        var cargo = new LinkedHashMap<Integer, byte[]>();
+                        var landing = new LinkedHashMap<Integer, byte[]>();
+                        for (int i = 0; i < 36; i++) {
+                            ItemStack item = menu.getItemInSlot(i);
+                            cargo.put(i, item == null || item.getType().isAir() ? new byte[0] : item.serializeAsBytes());
+                        }
+                        var inventory = ((Chest) destination.getState()).getBlockInventory();
+                        for (int i = 0; i < inventory.getSize(); i++) {
+                            ItemStack item = inventory.getItem(i);
+                            landing.put(i, item == null || item.getType().isAir() ? new byte[0] : item.serializeAsBytes());
+                        }
+                        var observer = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryObservation");
+                        Object report = observer.getMethod("compareNative", byte[].class, Map.class, Map.class)
+                                .invoke(null, prepared, cargo, landing);
+                        var states = new LinkedHashMap<String, String>();
+                        for (String group : List.of("cargo", "landing")) {
+                            Object slots = report.getClass().getMethod(group).invoke(report);
+                            states.put(group, slots.getClass().getMethod("state").invoke(slots).toString());
+                        }
+                        write(name + "-slot-states.json", states);
+                        if (!states.equals(Map.of("cargo", "BEFORE_ONLY", "landing", "BEFORE_ONLY"))
+                                || !extraEntities.isEmpty() || !records.equals(journalDigests(directory)))
+                            throw new AssertionError("Mixed or changed saved crash state; retained evidence requires reconciliation");
+                        // Independent runner verifies source/PDC/profile, fuel,
+                        // exact typed stacks, foreign entity, receipt checksums and
+                        // all eleven absent UUIDs against the two original witnesses.
+                        getLogger().info("NATIVE_MID_TRANSFER_RESTART_VERIFIED");
+                        complete.run();
+                    } catch (Throwable failure) {
+                        getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
+                    }
+                }));
+    }
+
     // A distinct server JVM reopens the same saved world and reads only existing chunks.
     // No fixture seeding, replay, restoration, receipt replacement or source mutation.
     private void runRecoveryRestart() {
@@ -688,9 +880,13 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         String[] names = {"journal_success", "journal_cancel", "journal_outcome_conflict"};
         int[] indices = {20, 22, 23};
         if (position == names.length) {
-            world.removePluginChunkTickets(this);
-            Bukkit.getScheduler().runTaskLater(this,
-                    () -> getLogger().info("NATIVE_RECOVERY_SAVED_WORLD_COMPLETE cases=3"), 40L);
+            Runnable complete = () -> {
+                world.removePluginChunkTickets(this);
+                Bukkit.getScheduler().runTaskLater(this,
+                        () -> getLogger().info("NATIVE_RECOVERY_SAVED_WORLD_COMPLETE cases=3"), 40L);
+            };
+            if (Boolean.getBoolean("galactifun.overflow.midTransfer")) verifyMidTransferRestart(addon, world, complete);
+            else complete.run();
             return;
         }
         String name = names[position];
