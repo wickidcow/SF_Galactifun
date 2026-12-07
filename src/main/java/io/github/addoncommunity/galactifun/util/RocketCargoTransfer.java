@@ -168,8 +168,11 @@ public final class RocketCargoTransfer {
                     recovery.outcome(restored ? RocketRecoveryJournal.Outcome.ROLLED_BACK_IN_MEMORY : RocketRecoveryJournal.Outcome.UNCERTAIN);
                 } catch (RuntimeException journalFailure) {
                     failure.addSuppressed(journalFailure);
-                    restored = false;
                 }
+                // Physical rollback is not durable completion. Even a successful
+                // rollback outcome retains a pending reservation across restart.
+                // Never let this path authorize releaseLaunch or a new attempt.
+                throw new TransferException(failure, restored, false);
             }
             throw new TransferException(failure, restored);
         } finally {
@@ -306,15 +309,35 @@ public final class RocketCargoTransfer {
     }
 
     public static final class TransferException extends IllegalStateException {
-        private final boolean rollbackComplete;
+        private final boolean physicalRollbackComplete;
+        private final boolean releaseAllowed;
 
         private TransferException(RuntimeException cause, boolean rollbackComplete) {
-            super("Rocket cargo transfer failed; rollback complete=" + rollbackComplete, cause);
-            this.rollbackComplete = rollbackComplete;
+            this(cause, rollbackComplete, rollbackComplete);
         }
 
+        private TransferException(RuntimeException cause, boolean physicalRollbackComplete, boolean releaseAllowed) {
+            super("Rocket cargo transfer failed; rollback complete=" + releaseAllowed, cause);
+            this.physicalRollbackComplete = physicalRollbackComplete;
+            this.releaseAllowed = releaseAllowed;
+        }
+
+        /**
+         * Historical release-safety predicate. Remains equivalent to physical
+         * rollback on the ordinary non-journal path; never grants release for
+         * an outstanding durable reservation.
+         */
         public boolean rollbackComplete() {
-            return rollbackComplete;
+            return mayReleaseLaunch();
+        }
+
+        /** In-memory restoration evidence only, not permission to retry or unlock. */
+        public boolean physicalRollbackComplete() {
+            return physicalRollbackComplete;
+        }
+
+        public boolean mayReleaseLaunch() {
+            return releaseAllowed;
         }
     }
 

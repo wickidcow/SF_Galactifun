@@ -119,6 +119,21 @@ def controls(proof, log, evidence):
         rejects("canceled native overflow gains admission file", lambda: reader.review_fixed(temporary))
         canceled.unlink()
 
+    release_rows = {name: json.loads((proof / (name + ".json")).read_text()) for name in
+                    ("journal_success", "journal_cancel", "journal_outcome_conflict", "journal_shared_destination")}
+    runner.verify_journal_release_receipts(release_rows)
+    for label, case, field, key, value in (
+        ("physically rolled back journal grants release", "journal_cancel", "failureGate", "mayReleaseLaunch", True),
+        ("legacy rollback accessor grants journal release", "journal_cancel", "failureGate", "rollbackComplete", True),
+        ("rollback completion evidence removed", "journal_cancel", "failureGate", "physicalRollbackComplete", False),
+        ("retry against retained journal grants release", "journal_cancel", "retryGate", "mayReleaseLaunch", True),
+        ("terminal collision falsely claims rollback", "journal_outcome_conflict", "failureGate", "physicalRollbackComplete", True),
+        ("shared landing refusal grants release", "journal_shared_destination", "failureGate", "mayReleaseLaunch", True),
+    ):
+        altered = copy.deepcopy(release_rows)
+        altered[case][field][key] = value
+        rejects(label, lambda: runner.verify_journal_release_receipts(altered))
+
     saved = {}
     for name in ("journal_success", "journal_cancel", "journal_outcome_conflict"):
         before = json.loads((proof / (name + "-saved-before.json")).read_text())

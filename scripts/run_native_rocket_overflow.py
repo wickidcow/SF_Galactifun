@@ -29,6 +29,38 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def verify_journal_release_receipts(rows):
+    """An in-memory rollback must not grant release for a durable reservation."""
+    def gate(row, field, physical):
+        actual = row.get(field)
+        require(isinstance(actual, dict) and set(actual) ==
+                {'physicalRollbackComplete', 'rollbackComplete', 'mayReleaseLaunch'}
+                and actual['physicalRollbackComplete'] is physical
+                and actual['rollbackComplete'] is False and actual['mayReleaseLaunch'] is False,
+                'Invalid journal release authority: ' + field)
+
+    require(set(rows) == {'journal_success', 'journal_cancel', 'journal_outcome_conflict',
+                          'journal_shared_destination'}, 'Incomplete journal release receipts')
+    success = rows['journal_success']
+    require(success.get('verified') is True and success.get('pending') is True
+            and success.get('failureGate') == {} and success.get('retryGate') == {},
+            'Successful journal transaction unexpectedly claims failure release evidence')
+    for name, physical in [('journal_cancel', True), ('journal_outcome_conflict', False),
+                           ('journal_shared_destination', False)]:
+        row = rows[name]
+        require(row.get('verified') is True, 'Unverified journal failure: ' + name)
+        gate(row, 'failureGate', physical)
+        if name == 'journal_cancel':
+            gate(row, 'retryGate', False)
+            require(row.get('pending') is True, 'Rollback reservation lost')
+        elif name == 'journal_outcome_conflict':
+            require(row.get('retryGate') == {} and row.get('pending') is True,
+                    'Terminal conflict reservation lost')
+        else:
+            require(row.get('newSpawnEvents') == 0 and row.get('sourceUnchanged') is True
+                    and row.get('destinationUnchanged') is True, 'Shared destination refusal mutated state')
+
+
 def verify_saved_state(before, after, name):
     """Compare native item contents, not GZIP bytes or unordered NBT compound order.
     Original receipt and journal bytes remain independently hash-pinned.
@@ -479,6 +511,10 @@ def main():
     # Historical baseline/candidate receipts and the original first-boot gate are unchanged.
     if args.mode == 'fixed' and args.source_commit is not None:
         ACTIVE_PHASE = 'saved-world-restart'
+        release_names = (*names, 'journal_shared_destination')
+        release_rows = {name: json.loads((probe / (name + '.json')).read_text()) for name in release_names}
+        verify_journal_release_receipts(release_rows)
+        release_receipt_hashes = {name: sha(probe / (name + '.json')) for name in release_names}
         original = saved_receipt_hashes(probe, names)
         if abrupt is not None:
             require(original == abrupt['before_kill_receipts'], 'Pre-kill receipts differ before reopening')
@@ -536,7 +572,10 @@ def main():
         require(all(sha(probe / path) == digest for path, digest in original.items()),
                 'Original saved-state receipts or journal bytes changed on restart')
         require((plugins / 'Galactifun/stargates.yml').read_bytes() == gates, 'Saved gate bytes changed on restart')
+        require(all(sha(probe / (name + '.json')) == digest for name, digest in release_receipt_hashes.items()),
+                'Original journal release authority receipts changed on restart')
         restart = {'cases': list(names), 'process_exit': process.returncode,
+                   'journal_release_receipts': release_receipt_hashes,
                    'log_sha256': sha(restart_log), 'log_review': restart_logs,
                    'original_receipts': original, 'observed_receipts': actual,
                    'scope': ('external SIGKILL after acknowledged save-all flush; ' if abrupt else 'normal stopped-world restart; ')

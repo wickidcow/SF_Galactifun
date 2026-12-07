@@ -458,6 +458,8 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         spawnEvents.clear();
         boolean outcomeConflict = name.equals("journal_outcome_conflict");
         Path[] conflictingRecord = {null};
+        Map<String, Boolean> failureGate = Map.of();
+        Map<String, Boolean> retryGate = Map.of();
         Block source = rocket;
         if (outcomeConflict) {
             // Inject an exclusive-create collision AFTER all overflow admission records
@@ -478,8 +480,8 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                 transfer.invoke(null, source, destination, inventory, delivery.subList(0, 2), journal);
                 if (cancelled != 0 || outcomeConflict) throw new AssertionError("Expected journaled transfer failure not observed");
             } catch (java.lang.reflect.InvocationTargetException failure) {
-                if ((cancelled == 0 && !outcomeConflict) || !failure.getCause().getClass().getName().endsWith("$TransferException")
-                        || (boolean) failure.getCause().getClass().getMethod("rollbackComplete").invoke(failure.getCause()) != !outcomeConflict) throw failure;
+                if ((cancelled == 0 && !outcomeConflict) || !failure.getCause().getClass().getName().endsWith("$TransferException")) throw failure;
+                failureGate = requireJournalReleaseDenied(failure.getCause(), !outcomeConflict);
                 if (outcomeConflict && !(failure.getCause().getCause() instanceof java.io.UncheckedIOException))
                     throw new AssertionError("Outcome collision did not cause the expected journal write failure", failure);
             }
@@ -533,8 +535,8 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                     transfer.invoke(null, rocket, destination, inventory, delivery.subList(0, 2), reopened);
                     throw new AssertionError("Existing pending journal allowed second transfer");
                 } catch (java.lang.reflect.InvocationTargetException failure) {
-                    if (!failure.getCause().getClass().getName().endsWith("$TransferException")
-                            || (boolean) failure.getCause().getClass().getMethod("rollbackComplete").invoke(failure.getCause())) throw failure;
+                    if (!failure.getCause().getClass().getName().endsWith("$TransferException")) throw failure;
+                    retryGate = requireJournalReleaseDenied(failure.getCause(), false);
                 }
                 if (spawnCount != beforeRetry || !inventory.isEmpty()) throw new AssertionError("Duplicate journal mutated destination");
                 for (int i = 0; i < cargo.size(); i++)
@@ -576,7 +578,8 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             else journalType.getMethod("inspectPending").invoke(reopened);
             if (!(boolean) journalType.getMethod("hasPending", siteType).invoke(reopened, site))
                 throw new AssertionError("Journaled transfer lost pending reservation");
-            write(name + ".json", Map.of("outcome", expectedOutcome, "overflow", expected, "pending", true, "verified", true));
+            write(name + ".json", Map.of("outcome", expectedOutcome, "overflow", expected, "pending", true, "verified", true,
+                    "failureGate", failureGate, "retryGate", retryGate));
             // Only after the real transfer and live admission assertions: stabilize
             // disposable fixture drops against motion, despawn and pickup. The test
             // qualifies persisted entity identity, not normal item lifetime.
@@ -881,6 +884,7 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                 || (boolean) journalType.getMethod("hasPending", siteType).invoke(reopened, sourceSite))
             throw new AssertionError("Shared target reservation setup differs");
         Map<String, String> recordsBefore = journalDigests(directory);
+        Map<String, Boolean> failureGate;
         activeCase = "journal_shared_destination";
         cancelAt = 0;
         spawnCount = 0;
@@ -895,9 +899,9 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
             } catch (java.lang.reflect.InvocationTargetException failure) {
                 Throwable cause = failure.getCause();
                 if (!cause.getClass().getName().endsWith("$TransferException")
-                        || (boolean) cause.getClass().getMethod("rollbackComplete").invoke(cause)
                         || !(cause.getCause() instanceof java.io.UncheckedIOException io)
                         || !(io.getCause() instanceof java.nio.file.FileAlreadyExistsException)) throw failure;
+                failureGate = requireJournalReleaseDenied(cause, false);
             }
             if (spawnCount != 0 || !spawnEvents.isEmpty() || !destinationSpawnEvents.isEmpty()
                     || !foreign.isValid() || !destinationBefore.equals(stacks(((Chest) target.getState()).getBlockInventory().getStorageContents()))
@@ -915,11 +919,22 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                     throw new AssertionError("Shared destination rejection mutated cargo");
             }
             write("journal_shared_destination.json", Map.of("verified", true, "newSpawnEvents", spawnCount,
-                    "retainedReceiptDigests", recordsBefore, "destinationUnchanged", true, "sourceUnchanged", true));
+                    "retainedReceiptDigests", recordsBefore, "destinationUnchanged", true, "sourceUnchanged", true,
+                    "failureGate", failureGate));
             getLogger().info("NATIVE_JOURNALED_TRANSFER_VERIFIED journal_shared_destination");
         } finally {
             activeCase = null;
         }
+    }
+
+    private static Map<String, Boolean> requireJournalReleaseDenied(Throwable failure, boolean expectedPhysical) throws Exception {
+        var type = failure.getClass();
+        boolean physical = (boolean) type.getMethod("physicalRollbackComplete").invoke(failure);
+        boolean legacy = (boolean) type.getMethod("rollbackComplete").invoke(failure);
+        boolean release = (boolean) type.getMethod("mayReleaseLaunch").invoke(failure);
+        if (physical != expectedPhysical || legacy || release)
+            throw new AssertionError("Journal failure confused physical rollback with release authority", failure);
+        return Map.of("physicalRollbackComplete", physical, "rollbackComplete", legacy, "mayReleaseLaunch", release);
     }
 
     private static Map<String, String> journalDigests(Path directory) throws Exception {
