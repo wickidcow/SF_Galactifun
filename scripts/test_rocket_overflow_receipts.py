@@ -197,6 +197,52 @@ def controls(proof, log, evidence):
     ):
         rejects(label, lambda: runner.validate_abrupt_exit(code, log, marker))
 
+    # Independent SQLite prerequisite controls use a disposable database only.
+    # The real server database is inspected read-only, never seeded by this oracle.
+    import sqlite3
+    with tempfile.TemporaryDirectory(prefix="galactifun-db-controls-") as folder:
+        database = Path(folder) / "fixture.db"
+        witness = json.loads((proof / "journal_cancel-saved-before.json").read_text())
+        witnesses = {"journal_cancel": witness}
+        x, y, z = witness["source"]
+        pad, source = f"world;{x}:{y - 1}:{z}", f"world;{x}:{y}:{z}"
+        connection = sqlite3.connect(database)
+        try:
+            connection.executescript("CREATE TABLE block_record(loc TEXT,sf_id TEXT);"
+                                     "CREATE TABLE block_data(loc TEXT,data_key TEXT,data_val TEXT);"
+                                     "CREATE TABLE block_inventory(loc TEXT,i_slot INTEGER,i_item BLOB);")
+            for location, sf_id, metadata in ((pad, "LAUNCH_PAD_CORE", witness["padData"]),
+                                              (source, witness["sourceId"], witness["sourceData"])):
+                connection.execute("INSERT INTO block_record VALUES(?,?)", (location, sf_id))
+                for key, value in metadata.items():
+                    connection.execute("INSERT INTO block_data VALUES(?,?,?)",
+                                       (location, key, base64.b64encode(value.encode()).decode()))
+            for slot, item in list(enumerate(witness["cargo"])) + [(49, witness["fuel"])]:
+                if item is not None:
+                    connection.execute("INSERT INTO block_inventory VALUES(?,?,?)",
+                                       (pad, slot, b"SF2\0" + base64.b64decode(item["bytes"], validate=True)))
+            connection.commit()
+            original_hash = digest(database)
+            def check_database(path):
+                reader.require(all(not row["errors"] for row in runner.inspect_fixture_database(path, witnesses).values()),
+                               "Committed fixture database differs")
+            check_database(database)
+            for label, sql in (
+                    ("committed pad metadata omitted", "DELETE FROM block_data WHERE data_key='native-recovery-probe'"),
+                    ("committed source identity omitted", "DELETE FROM block_record WHERE sf_id='ROCKET_TIER_THREE'"),
+                    ("committed fuel slot omitted", "DELETE FROM block_inventory WHERE i_slot=49"),
+                    ("committed native item encoding changed", "UPDATE block_inventory SET i_item=substr(i_item,1,3) WHERE i_slot=0")):
+                mutated = Path(folder) / "mutated.db"
+                with sqlite3.connect(mutated) as clone:
+                    connection.backup(clone)
+                    clone.execute(sql)
+                rejects(label, lambda: check_database(mutated))
+                clone.close()
+                mutated.unlink()
+            reader.require(digest(database) == original_hash, "Read-only fixture oracle modified database")
+        finally:
+            connection.close()
+
     log_mutations = {
         "wrong declared transaction cause": full_log.replace(
             "Caused by: java.lang.IllegalStateException: Native overflow item was not admitted exactly",

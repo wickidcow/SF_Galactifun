@@ -266,6 +266,68 @@ def saved_receipt_hashes(probe, names):
     return original
 
 
+def inspect_fixture_database(database, witnesses):
+    """Read committed SQLite state, never flush or repair the running server's storage."""
+    import sqlite3
+    from contextlib import closing
+    import verify_rocket_overflow_receipts as reader
+
+    require(database.is_file() and not database.is_symlink(), 'Missing native fixture database')
+    report = {}
+    with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as connection:
+        connection.execute('PRAGMA query_only=ON')
+        connection.execute('BEGIN')
+        for name, witness in witnesses.items():
+            x, y, z = witness['source']
+            source = f'world;{x}:{y}:{z}'
+            pad = f'world;{x}:{y - 1}:{z}'
+            errors = []
+            for location, expected_id, expected_data in (
+                    (pad, 'LAUNCH_PAD_CORE', witness['padData']),
+                    (source, witness['sourceId'], witness['sourceData'])):
+                actual_id = connection.execute('SELECT sf_id FROM block_record WHERE loc=?', (location,)).fetchall()
+                if actual_id != ([] if expected_id is None else [(expected_id,)]):
+                    errors.append(location + ': block identity')
+                actual_data = dict(connection.execute('SELECT data_key,data_val FROM block_data WHERE loc=?', (location,)))
+                expected_encoded = {key: base64.b64encode(value.encode()).decode()
+                                    for key, value in (expected_data or {}).items()}
+                if actual_data != expected_encoded:
+                    errors.append(location + ': block metadata')
+            expected_slots = {slot: stack for slot, stack in enumerate(witness['cargo']) if stack is not None}
+            if witness['fuel'] is not None:
+                expected_slots[49] = witness['fuel']
+            actual_slots = dict(connection.execute('SELECT i_slot,i_item FROM block_inventory WHERE loc=?', (pad,)))
+            if actual_slots.keys() != expected_slots.keys():
+                errors.append(pad + ': inventory slot set')
+            for slot in expected_slots.keys() & actual_slots.keys():
+                expected = expected_slots[slot]
+                reader.native_stack(expected)
+                raw = actual_slots[slot]
+                if (not isinstance(raw, bytes) or not raw.startswith(b'SF2\0') or
+                        reader.nbt(raw[4:]) != reader.nbt(base64.b64decode(expected['bytes'], validate=True))):
+                    errors.append(pad + ': typed slot ' + str(slot))
+            report[name] = {'errors': errors, 'committed_slots': sorted(actual_slots)}
+    return report
+
+
+def await_fixture_database(database, witnesses, process, evidence, log_path):
+    """Paper save-all acknowledges world IO, not Slimefun's delayed SQLite metadata writes."""
+    import sqlite3
+    deadline = time.monotonic() + 60
+    while process.poll() is None and time.monotonic() < deadline:
+        require('NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' not in log_path.read_text(errors='replace'),
+                'Native fixture failed while waiting for its committed baseline')
+        try:
+            report = inspect_fixture_database(database, witnesses)
+        except sqlite3.OperationalError as failure:
+            report = {'database': {'errors': [str(failure)]}}
+        evidence.write_text(json.dumps(report, indent=2) + '\n')
+        if all(not row['errors'] for row in report.values()):
+            return report
+        time.sleep(0.25)
+    raise RuntimeError('Pre-transfer SQLite baseline never became exact; no qualifying crash boundary attempted')
+
+
 def download_paper(destination, evidence):
     headers = {'User-Agent': 'GalactifunNativeOverflowValidation/1.0 (https://github.com/wickidcow/SF_Galactifun)'}
     with urlopen(Request('https://fill.papermc.io/v3/projects/paper/versions/26.3/builds', headers=headers), timeout=45) as response:
@@ -523,6 +585,14 @@ def main():
                     require(pre.is_file() and not list(directory.iterdir()),
                             'Missing untouched pre-transfer fixture')
                     pre_sha = sha(pre)
+                    database = server / 'data-storage/Slimefun/block-storage.db'
+                    witnesses = {name: json.loads((probe / (name + '-saved-before.json')).read_text())
+                                 for name in names}
+                    witnesses['journal_mid_transfer'] = json.loads(pre.read_text())
+                    await_fixture_database(database, witnesses, process,
+                                           evidence / 'mid-transfer-database-before.json', log_path)
+                    require(saved_receipt_hashes(probe, names) == pre_kill and sha(pre) == pre_sha,
+                            'Original fixture witnesses changed while waiting for committed database')
                     (probe / 'mid-transfer-start').touch(exist_ok=False)
                     deadline = time.monotonic() + 20
                     while process.poll() is None and time.monotonic() < deadline:
@@ -546,6 +616,8 @@ def main():
                 process.wait(timeout=15)
                 validate_abrupt_exit(process.returncode, log_path.read_text(errors='replace'), marker)
                 if mid_transfer is not None:
+                    database_after = inspect_fixture_database(database, witnesses)
+                    (evidence / 'mid-transfer-database-after-kill.json').write_text(json.dumps(database_after, indent=2) + '\n')
                     (evidence / 'mid-transfer-kill.json').write_text(json.dumps(mid_transfer, indent=2) + '\n')
                 require(saved_receipt_hashes(probe, names) == pre_kill, 'Receipts changed across kill')
                 abrupt = {'signal': 'SIGKILL', 'process_exit': process.returncode,
@@ -655,6 +727,8 @@ def main():
         require(all(sha(probe / (name + '.json')) == digest for name, digest in release_receipt_hashes.items()),
                 'Original journal release authority receipts changed on restart')
         if args.mid_transfer:
+            require(all(not row['errors'] for row in database_after.values()),
+                    'Mixed committed database state after in-flight kill; manual reconciliation required')
             require(mid_transfer is not None and output.count('NATIVE_MID_TRANSFER_RESTART_VERIFIED') == 1,
                     'Missing native mid-transfer restart witness')
             name = 'journal_mid_transfer'
