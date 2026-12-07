@@ -30,6 +30,8 @@ jobs:
           $sources = @(
             "${main}RocketRecoveryJournal.java",
             "${main}RocketRecoveryImage.java",
+            "${main}RocketRecoveryObservation.java",
+            "${main}NativeRecoveryItemImage.java",
             "${test}RocketRecoveryCrashFixture.java",
             "${test}RocketRecoveryFilesystemQualification.java"
           )

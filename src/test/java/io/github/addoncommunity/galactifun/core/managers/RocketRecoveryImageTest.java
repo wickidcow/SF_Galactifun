@@ -83,8 +83,14 @@ class RocketRecoveryImageTest {
         Site source = new Site(UUID.randomUUID(), -12, 80, 34);
         Site target = new Site(UUID.randomUUID(), 56, 80, -78);
         var journal = new RocketRecoveryJournal(directory);
-        journal.prepare(new Receipt(source, target, UUID.randomUUID(), encoded));
-        assertArrayEquals(encoded, new RocketRecoveryJournal(directory).readPending(source).image());
+        // These opaque, deliberately incomplete codec bytes are not a conserved native plan.
+        // The codec round-trip above remains valid, but journal admission must fail closed.
+        assertThrows(IOException.class, () -> journal.prepare(new Receipt(source, target, UUID.randomUUID(), encoded)));
+        assertFalse(journal.hasPending(source));
+        assertTrue(journal.inspectPending().isEmpty());
+        try (var entries = java.nio.file.Files.list(directory)) {
+            assertEquals(0, entries.count());
+        }
     }
 
     @Test
