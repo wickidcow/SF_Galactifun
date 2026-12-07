@@ -706,9 +706,11 @@ public final class NativeAlienProbe extends JavaPlugin {
                 if (fail) throw new AssertionError("Injected transfer fault returned a successful delivery");
             } catch (java.lang.reflect.InvocationTargetException failure) {
                 Throwable cause = failure.getCause();
+                boolean expectedRelease = !variant.equals("source_replaced");
                 if (!fail || !cause.getClass().getSimpleName().equals("TransferException")
-                        || !Boolean.TRUE.equals(cause.getClass().getMethod("rollbackComplete").invoke(cause))) {
-                    throw new AssertionError("Native transfer rollback did not complete: " + variant, cause);
+                        || !Boolean.valueOf(expectedRelease).equals(cause.getClass().getMethod("rollbackComplete").invoke(cause))
+                        || !Boolean.valueOf(expectedRelease).equals(cause.getClass().getMethod("mayReleaseLaunch").invoke(cause))) {
+                    throw new AssertionError("Native transfer rollback/release disposition differed: " + variant, cause);
                 }
             }
             if (variant.equals("source_replaced")) {
@@ -718,6 +720,7 @@ public final class NativeAlienProbe extends JavaPlugin {
                         || !exact(physicalFuel, menu.getItemInSlot(49)) || !sameInventory(destinationBefore, inventory.getStorageContents())) {
                     throw new AssertionError("A replacement rocket was deleted or its metadata was overwritten");
                 }
+                getLogger().info("NATIVE_ROCKET_REPLACED_SOURCE_PASS cargoRestored=true releaseDenied=true foreignSourcePreserved=true");
             } else if (fail) {
                 if (injected.get() < 1 || !exact(first, menu.getItemInSlot(0)) || !exact(second, menu.getItemInSlot(35))
                         || !exact(physicalFuel, menu.getItemInSlot(49)) || !sameInventory(destinationBefore, inventory.getStorageContents())

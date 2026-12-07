@@ -139,22 +139,36 @@ public final class RocketCargoTransfer {
             // Restoring source while a destination write is unaccounted for can duplicate cargo.
             // Keep the launch locked for operator inspection if any rollback is uncertain.
             if (restored) {
-                if (removingSource) restored = source.restore(failure);
+                boolean sourceOwned = !removingSource || source.restore(failure);
+                if (sourceOwned) {
+                    try {
+                        sourceOwned = source.matches();
+                    } catch (RuntimeException verificationFailure) {
+                        failure.addSuppressed(verificationFailure);
+                        sourceOwned = false;
+                    }
+                }
+                boolean cargoRestored = false;
+                // Before source removal, the cargo belongs to the independently
+                // guarded original pad/menu, not the possibly replaced skull.
+                // Restore only our attempted debits after proven delivery rollback.
+                // A source conflict must still deny launch release, even when
+                // the pad cargo is restored. After an attempted source removal,
+                // retain the stricter requirement to recover the original source.
+                if (sourceOwned || !removingSource) {
+                    try {
+                        cargoRestored = cargo.restore();
+                    } catch (RuntimeException rollbackFailure) {
+                        failure.addSuppressed(rollbackFailure);
+                    }
+                }
+                restored = sourceOwned && cargoRestored;
                 if (restored) {
                     try {
-                        // A foreign replacement must not reach finishLaunch's releaseLaunch,
-                        // which clears the original attempt's persisted launch flags.
+                        // Cargo compensation may itself invoke external code.
                         restored = source.matches();
                     } catch (RuntimeException verificationFailure) {
                         failure.addSuppressed(verificationFailure);
-                        restored = false;
-                    }
-                }
-                if (restored) {
-                    try {
-                        restored = cargo.restore();
-                    } catch (RuntimeException rollbackFailure) {
-                        failure.addSuppressed(rollbackFailure);
                         restored = false;
                     }
                 }

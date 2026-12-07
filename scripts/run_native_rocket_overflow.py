@@ -242,8 +242,8 @@ def verify_direct_inventory_transfers(probe):
             else:
                 expected = dict(row['sourceBefore'], **{'unknown-owner-note': 'foreign direct source'})
                 require(row['cause'] == 'Rocket changed during destination insertion'
-                        and row['sourceAfter'] == expected and row['cargoAfter'] == [None] * 36,
-                        'Direct source conflict overwritten or falsely compensated')
+                        and row['sourceAfter'] == expected and row['cargoAfter'] == original,
+                        'Direct source conflict overwritten or original pad cargo not restored')
         result[name] = sha(path)
     return result
 

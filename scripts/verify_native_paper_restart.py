@@ -186,6 +186,8 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Native rocket source debit rollback witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_DESTINATION_TRANSACTION_PASS insertBefore=true insertAfter=true sourceBefore=true sourceAfter=true success=true capacity=true metadataExact=true") != 1:
         raise RuntimeError(f"Native rocket destination transaction witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
+    if output.count("NATIVE_ROCKET_REPLACED_SOURCE_PASS cargoRestored=true releaseDenied=true foreignSourcePreserved=true") != 1:
+        raise RuntimeError(f"Native replaced-source cargo/release witness failed on cycle {cycle}")
     if output.count("NATIVE_ROCKET_DESTINATION_RESTART_PASS ") != (8 if cycle == 2 else 0):
         raise RuntimeError(f"Native rocket destination restart witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_FOREIGN_DESTINATION_PASS laterSlotPreserved=true rollbackRefused=true") != 1:

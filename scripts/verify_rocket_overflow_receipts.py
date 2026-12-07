@@ -31,7 +31,7 @@ FIXED_CASES = {
     "returned_foreign": {"outcome": "locked", "calls": 2, "events": 2, "cancel_at": 0, "final_cancelled": [], "cause": "Native overflow writer returned a different item", "physical_payload_units": 0, "source_payload_units": 6, "missing_payload_units": 702, "extra_payload_units": 0},
     "transformed": {"outcome": "locked", "calls": 2, "events": 2, "cancel_at": 0, "final_cancelled": [], "cause": "Native overflow item was not admitted exactly", "physical_payload_units": 0, "source_payload_units": 6, "missing_payload_units": 702, "extra_payload_units": 0},
     "disappeared_admitted": {"outcome": "locked", "calls": 2, "events": 2, "cancel_at": 0, "final_cancelled": [2], "cause": "Native overflow item was not admitted exactly", "physical_payload_units": 27, "source_payload_units": 6, "missing_payload_units": 675, "extra_payload_units": 0},
-    "source_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Rocket changed during destination insertion", "physical_payload_units": 0, "source_payload_units": 0, "missing_payload_units": 708, "extra_payload_units": 0},
+    "source_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Rocket changed during destination insertion", "physical_payload_units": 702, "source_payload_units": 0, "missing_payload_units": 6, "extra_payload_units": 0},
     "destination_slot_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Landing inventory changed during insertion", "physical_payload_units": 0, "source_payload_units": 6, "missing_payload_units": 702, "extra_payload_units": 0},
     "destination_block_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Landing chest was detached or replaced", "physical_payload_units": 356, "source_payload_units": 6, "missing_payload_units": 352, "extra_payload_units": 6},
     "destination_chest_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Landing chest was detached or replaced", "physical_payload_units": 356, "source_payload_units": 6, "missing_payload_units": 352, "extra_payload_units": 6},
@@ -417,7 +417,7 @@ def review_fixed(root):
             # This describes the still-placed source, not a second physical
             # fuel/rocket stack or a claim that uncertain cargo is saved.
             source_representation = ledger(row["expectedDelivery"][:2])
-        expected_cargo = row["cargoBefore"] if outcome == "rollback" else [None] * 36
+        expected_cargo = row["cargoBefore"] if outcome == "rollback" or name == "source_replaced" else [None] * 36
         if name == "cargo_replaced":
             expected_cargo = row["cargoBefore"][:35] + [row["replacement"]]
         require(row["cargoAfter"] == expected_cargo, name + ": exact source cargo disposition differs")
@@ -469,7 +469,7 @@ def review_fixed(root):
         physical = ledger(physical_items)
         foreign_items = ledger([row["replacement"]]) if name in (
             "transformed", "destination_slot_replaced", "destination_chest_replaced", "cargo_replaced") else collections.Counter()
-        wanted_payload = row["expectedDelivery"] if outcome == "commit" else row["cargoBefore"] if outcome == "rollback" else []
+        wanted_payload = row["expectedDelivery"] if outcome == "commit" else row["cargoBefore"] if outcome == "rollback" or name == "source_replaced" else []
         if name == "disappeared_admitted":
             wanted_payload = [row["cargoBefore"][25]]
         elif name in ("destination_block_replaced", "destination_chest_replaced"):
