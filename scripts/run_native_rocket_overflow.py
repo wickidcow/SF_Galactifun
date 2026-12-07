@@ -208,6 +208,46 @@ def validate_abrupt_exit(returncode, output, marker):
                           output, re.I), 'Unexpected graceful shutdown or incomplete fixture')
 
 
+def verify_direct_inventory_transfers(probe):
+    """Require the native inventory-only overload to conserve success and refuse conflicts."""
+    import verify_rocket_overflow_receipts as reader
+    result = {}
+    for name in ('direct_success', 'direct_cargo_conflict', 'direct_source_conflict'):
+        path = probe / (name + '.json')
+        require(path.is_file() and not path.is_symlink(), 'Missing direct inventory proof: ' + name)
+        row = json.loads(path.read_text())
+        require(row['case'] == name and len(row['cargoBefore']) == 36
+                and len(row['cargoAfter']) == 36 and len(row['destinationAfter']) == 27,
+                'Direct inventory dimensions differ: ' + name)
+        reader.validate_images(row)
+        original = row['cargoBefore']
+        require(all(item['type'] == 'DIAMOND' and item['amount'] == slot + 2
+                    for slot, item in enumerate(original)), 'Direct inventory seed differs: ' + name)
+        require(row['fuelBefore'] == row['fuelAfter'] and row['fuelBefore']['type'] == 'LAVA_BUCKET',
+                'Direct physical fuel changed: ' + name)
+        if name == 'direct_success':
+            require(row['mayRelease'] is None and row['cause'] is None and row['sourceTypeAfter'] == 'AIR'
+                    and row['sourceAfter'] is None and row['pdcAfter'] is None
+                    and row['cargoAfter'] == [None] * 36 and row['destinationAfter'] == original[:27]
+                    and row['leftovers'] == original[27:], 'Direct successful transfer not conserved')
+        else:
+            require(row['mayRelease'] is False and row['leftovers'] is None
+                    and row['sourceTypeAfter'] == 'PLAYER_HEAD' and row['pdcBefore'] == row['pdcAfter']
+                    and row['destinationAfter'] == [None] * 27, 'Direct conflict improperly released: ' + name)
+            if name == 'direct_cargo_conflict':
+                require(row['cause'] == 'Debited cargo changed during overflow delivery'
+                        and row['sourceBefore'] == row['sourceAfter']
+                        and row['cargoAfter'] == original[:35] + [row['replacement']],
+                        'Direct cargo conflict overwritten or not detected')
+            else:
+                expected = dict(row['sourceBefore'], **{'unknown-owner-note': 'foreign direct source'})
+                require(row['cause'] == 'Rocket changed during destination insertion'
+                        and row['sourceAfter'] == expected and row['cargoAfter'] == [None] * 36,
+                        'Direct source conflict overwritten or falsely compensated')
+        result[name] = sha(path)
+    return result
+
+
 def saved_receipt_hashes(probe, names):
     original = {}
     for name in names:
@@ -506,6 +546,7 @@ def main():
             and environment['paper'] == '26.3-273-f9a9898 (MC: 26.3)', 'Actual native environment/input mismatch')
     require(all(sha(source / name) == expected for name, expected in freeze['sources'].items()), 'Source changed after freeze')
     initial_exit = process.returncode
+    direct_inventory = verify_direct_inventory_transfers(probe) if args.mode == 'fixed' and args.source_commit is not None else None
     restart = None
     # Only the exact clean-source fixed lane uses the new saved-world gate.
     # Historical baseline/candidate receipts and the original first-boot gate are unchanged.
@@ -586,6 +627,7 @@ def main():
     result.update({'inputs': freeze, 'process_exit': initial_exit, 'full_log_sha256': sha(log_path),
                    'abrupt_exit': abrupt,
                    'saved_world_restart': restart,
+                   'direct_inventory_receipts': direct_inventory,
                    'helper_sha256': sha(plugins / 'NativeRocketOverflowProbe.jar'), 'log_review': logs,
                    'saved_world_and_database_retained': True})
     (evidence / (args.mode + '-review.json')).write_text(json.dumps(result, indent=2) + '\n')

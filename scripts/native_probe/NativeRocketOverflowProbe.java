@@ -161,7 +161,8 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                             "source_after", "source_data_after", "fresh_wrapper");
             List<String> scheduled = new ArrayList<>(cases);
             if (!System.getProperty("galactifun.overflow.mode", "fixed").equals("baseline")) {
-                scheduled.addAll(List.of("journal_success", "journal_shared_destination", "journal_cancel", "journal_outcome_conflict"));
+                scheduled.addAll(List.of("journal_success", "journal_shared_destination", "journal_cancel", "journal_outcome_conflict",
+                        "direct_success", "direct_cargo_conflict", "direct_source_conflict"));
             }
             runNextCase(addon, world, List.copyOf(scheduled), cases.size(), 0);
         } catch (Throwable failure) {
@@ -317,6 +318,10 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         sourceWrites = 0;
 
         ClassLoader loader = addon.getClass().getClassLoader();
+        if (name.startsWith("direct_")) {
+            verifyInventoryOnlyTransfer(loader, name, rocket, menu, inventory, cargo, physicalFuel);
+            return;
+        }
         Class<?> rocketClass = loader.loadClass("io.github.addoncommunity.galactifun.api.items.Rocket");
         Class<?> reservationClass = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketLaunchRegistry$Reservation");
         Class<?> registryClass = reservationClass.getEnclosingClass();
@@ -432,6 +437,63 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         write(name + ".json", row);
         if (invocationFailure != null) throw new IllegalStateException("Actual finishLaunch threw", invocationFailure);
         getLogger().info("NATIVE_OVERFLOW_CASE_RECORDED " + name + " spawnAttempts=" + spawnCount);
+    }
+
+    // Exercise the public inventory-only overload on real native stacks and blocks.
+    // The proxy injects a synchronous external mutation only after the first real write.
+    private void verifyInventoryOnlyTransfer(ClassLoader loader, String name, Block rocket,
+            me.mrCookieSlime.Slimefun.api.inventory.BlockMenu menu, Inventory destination,
+            List<ItemStack> cargo, ItemStack fuel) throws Exception {
+        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+        var source = controller.getBlockData(rocket.getLocation());
+        Map<String, String> sourceBefore = Map.copyOf(source.getAllData());
+        String pdcBefore = Base64.getEncoder().encodeToString(((Skull) rocket.getState()).getPersistentDataContainer().serializeToBytes());
+        boolean[] injected = {false};
+        Inventory writer = (Inventory) Proxy.newProxyInstance(Inventory.class.getClassLoader(),
+                new Class<?>[] {Inventory.class}, (proxy, method, args) -> {
+            Object result;
+            try { result = method.invoke(destination, args); }
+            catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+            if (method.getName().equals("setItem") && args[1] != null && !injected[0]) {
+                injected[0] = true;
+                if (name.equals("direct_cargo_conflict")) menu.replaceExistingItem(35, replacement.clone());
+                if (name.equals("direct_source_conflict")) source.setData("unknown-owner-note", "foreign direct source");
+            }
+            return result;
+        });
+        var transfer = loader.loadClass("io.github.addoncommunity.galactifun.util.RocketCargoTransfer")
+                .getMethod("transfer", Block.class, Inventory.class, List.class);
+        Throwable failure = null;
+        List<?> leftovers = null;
+        try { leftovers = (List<?>) transfer.invoke(null, rocket, writer, List.of()); }
+        catch (java.lang.reflect.InvocationTargetException wrapped) { failure = wrapped.getCause(); }
+        if (!injected[0]) throw new AssertionError("Direct native inventory writer not reached");
+        var after = controller.getBlockData(rocket.getLocation());
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("case", name);
+        row.put("cargoBefore", cargo.stream().map(NativeRocketOverflowProbe::stack).toList());
+        row.put("cargoAfter", java.util.stream.IntStream.range(0, 36).mapToObj(menu::getItemInSlot).map(NativeRocketOverflowProbe::stack).toList());
+        row.put("destinationAfter", stacks(destination.getStorageContents()));
+        row.put("replacement", stack(replacement));
+        row.put("fuelBefore", stack(fuel));
+        row.put("fuelAfter", stack(menu.getItemInSlot(49)));
+        row.put("sourceBefore", sourceBefore);
+        row.put("sourceAfter", after == null ? null : Map.copyOf(after.getAllData()));
+        row.put("sourceTypeAfter", rocket.getType().name());
+        row.put("pdcBefore", pdcBefore);
+        row.put("pdcAfter", rocket.getState() instanceof Skull current
+                ? Base64.getEncoder().encodeToString(current.getPersistentDataContainer().serializeToBytes()) : null);
+        row.put("leftovers", leftovers == null ? null : leftovers.stream().map(item -> stack((ItemStack) item)).toList());
+        if (failure != null) {
+            if (!failure.getClass().getName().endsWith("RocketCargoTransfer$TransferException"))
+                throw new AssertionError("Unexpected direct transfer failure", failure);
+            row.put("mayRelease", failure.getClass().getMethod("mayReleaseLaunch").invoke(failure));
+            row.put("cause", failure.getCause().getMessage());
+        } else {
+            row.put("mayRelease", null);
+            row.put("cause", null);
+        }
+        write(name + ".json", row);
     }
 
     private void verifyJournaledTransfer(ClassLoader loader, String name, Block rocket, Block destination,

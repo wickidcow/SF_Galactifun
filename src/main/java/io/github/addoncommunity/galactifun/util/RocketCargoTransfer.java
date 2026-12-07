@@ -116,12 +116,10 @@ public final class RocketCargoTransfer {
             if (!source.matches()) throw new IllegalStateException("Rocket changed after launch preparation");
             cargo.debit();
             landing.apply();
-            if (drops != null) {
-                drops.apply();
-                landing.verifyAfter();
-                if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during overflow delivery");
-                drops.verifyAdmitted();
-            }
+            if (drops != null) drops.apply();
+            landing.verifyAfter();
+            if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during overflow delivery");
+            if (drops != null) drops.verifyAdmitted();
             if (!source.matches()) throw new IllegalStateException("Rocket changed during destination insertion");
             removingSource = true;
             rocket.setType(Material.AIR);
@@ -132,11 +130,9 @@ public final class RocketCargoTransfer {
             if (!rocket.getType().isAir() || SFStorage.hasData(rocket)) {
                 throw new IllegalStateException("Rocket source was not removed");
             }
-            if (drops != null) {
-                landing.verifyAfter();
-                if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during source removal");
-                drops.verifyAdmitted();
-            }
+            landing.verifyAfter();
+            if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during source removal");
+            if (drops != null) drops.verifyAdmitted();
         } catch (RuntimeException failure) {
             boolean dropsRestored = drops == null || drops.rollback(failure);
             boolean restored = landing.rollback(failure) && dropsRestored;
@@ -144,7 +140,7 @@ public final class RocketCargoTransfer {
             // Keep the launch locked for operator inspection if any rollback is uncertain.
             if (restored) {
                 if (removingSource) restored = source.restore(failure);
-                if (restored && drops != null) {
+                if (restored) {
                     try {
                         // A foreign replacement must not reach finishLaunch's releaseLaunch,
                         // which clears the original attempt's persisted launch flags.
