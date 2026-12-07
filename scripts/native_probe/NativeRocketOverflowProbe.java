@@ -641,6 +641,29 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                         if (name.equals("journal_outcome_conflict"))
                             expectJournalIoFailure(journalType.getMethod("inspectPending"), journal);
                         else journalType.getMethod("inspectPending").invoke(journal);
+                        Object receipt = journalType.getMethod("readPending", siteType).invoke(journal, site);
+                        byte[] prepared = (byte[]) receipt.getClass().getMethod("image").invoke(receipt);
+                        var cargo = new LinkedHashMap<Integer, byte[]>();
+                        var landing = new LinkedHashMap<Integer, byte[]>();
+                        for (int i = 0; i < 36; i++) {
+                            ItemStack item = menu.getItemInSlot(i);
+                            cargo.put(i, item == null || item.getType().isAir() ? new byte[0] : item.serializeAsBytes());
+                        }
+                        var inventory = ((Chest) destination.getState()).getBlockInventory();
+                        for (int i = 0; i < inventory.getSize(); i++) {
+                            ItemStack item = inventory.getItem(i);
+                            landing.put(i, item == null || item.getType().isAir() ? new byte[0] : item.serializeAsBytes());
+                        }
+                        var observer = loader.loadClass("io.github.addoncommunity.galactifun.core.managers.RocketRecoveryObservation");
+                        var report = observer.getMethod("compareNative", byte[].class, Map.class, Map.class)
+                                .invoke(null, prepared, cargo, landing);
+                        String expectedState = name.equals("journal_cancel") ? "BEFORE_ONLY" : "AFTER_ONLY";
+                        for (String group : List.of("cargo", "landing")) {
+                            Object slots = report.getClass().getMethod(group).invoke(report);
+                            if (!slots.getClass().getMethod("state").invoke(slots).toString().equals(expectedState))
+                                throw new AssertionError("Saved typed recovery observation differs: " + name + "/" + group);
+                        }
+                        getLogger().info("NATIVE_RECOVERY_TYPED_OBSERVATION_VERIFIED " + name + " " + expectedState);
                         Map<String, Object> actual = recoverySnapshot(name, rocket, destination, menu);
                         write(name + "-saved-after.json", actual);
                         var before = com.google.gson.JsonParser.parseString(Files.readString(getDataFolder().toPath().resolve(name + "-saved-before.json")));

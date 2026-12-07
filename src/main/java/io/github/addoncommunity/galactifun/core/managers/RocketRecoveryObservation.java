@@ -37,6 +37,22 @@ public final class RocketRecoveryObservation {
      */
     public static Report compare(byte[] preparedImage, Map<Integer, byte[]> cargo,
                                  Map<Integer, byte[]> landing) throws IOException {
+        return compareInternal(preparedImage, cargo, landing, false);
+    }
+
+    /**
+     * Read-only saved-world comparison, using all typed NBT fields instead of
+     * serialization order. Malformed/unsupported images fail the entire call.
+     * Original exact-byte comparison remains available for live observations.
+     * Neither mode authorizes any recovery mutation.
+     */
+    public static Report compareNative(byte[] preparedImage, Map<Integer, byte[]> cargo,
+                                       Map<Integer, byte[]> landing) throws IOException {
+        return compareInternal(preparedImage, cargo, landing, true);
+    }
+
+    private static Report compareInternal(byte[] preparedImage, Map<Integer, byte[]> cargo,
+                                          Map<Integer, byte[]> landing, boolean nativeImages) throws IOException {
         RocketRecoveryImage.Image image = RocketRecoveryImage.decode(preparedImage);
         Map<Integer, byte[]> cargoBefore = byIndex(image.cargo());
         if (cargoBefore.size() != CARGO_SLOTS) throw new IOException("Incomplete physical cargo plan");
@@ -45,8 +61,8 @@ public final class RocketRecoveryObservation {
             if (!cargoBefore.containsKey(i)) throw new IOException("Invalid physical cargo plan");
             cargoAfter.put(i, new byte[0]);
         }
-        return new Report(compareSlots(cargoBefore, cargoAfter, cargo),
-                compareSlots(byIndex(image.before()), byIndex(image.after()), landing));
+        return new Report(compareSlots(cargoBefore, cargoAfter, cargo, nativeImages),
+                compareSlots(byIndex(image.before()), byIndex(image.after()), landing, nativeImages));
     }
 
     private static Map<Integer, byte[]> byIndex(List<RocketRecoveryImage.Slot> slots) {
@@ -56,16 +72,19 @@ public final class RocketRecoveryObservation {
     }
 
     private static Slots compareSlots(Map<Integer, byte[]> before, Map<Integer, byte[]> after,
-                                      Map<Integer, byte[]> actual) {
+                                      Map<Integer, byte[]> actual, boolean nativeImages) throws IOException {
         Map<Integer, Match> matches = new LinkedHashMap<>();
         for (int index : before.keySet()) {
+            Object beforeImage = nativeImages ? NativeRecoveryItemImage.decode(before.get(index)) : null;
+            Object afterImage = nativeImages ? NativeRecoveryItemImage.decode(after.get(index)) : null;
             byte[] observed = actual.get(index);
             if (observed == null) {
                 matches.put(index, Match.MISSING);
                 continue;
             }
-            boolean b = Arrays.equals(before.get(index), observed);
-            boolean a = Arrays.equals(after.get(index), observed);
+            Object observedImage = nativeImages ? NativeRecoveryItemImage.decode(observed) : null;
+            boolean b = nativeImages ? beforeImage.equals(observedImage) : Arrays.equals(before.get(index), observed);
+            boolean a = nativeImages ? afterImage.equals(observedImage) : Arrays.equals(after.get(index), observed);
             matches.put(index, b && a ? Match.BOTH : b ? Match.BEFORE : a ? Match.AFTER : Match.DIFFERENT);
         }
         for (Integer index : actual.keySet()) {
