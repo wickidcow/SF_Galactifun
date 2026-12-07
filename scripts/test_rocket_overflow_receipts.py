@@ -119,6 +119,49 @@ def controls(proof, log, evidence):
         rejects("canceled native overflow gains admission file", lambda: reader.review_fixed(temporary))
         canceled.unlink()
 
+    saved = {}
+    for name in ("journal_success", "journal_cancel", "journal_outcome_conflict"):
+        before = json.loads((proof / (name + "-saved-before.json")).read_text())
+        after = json.loads((proof / (name + "-saved-after.json")).read_text())
+        runner.verify_saved_state(before, after, name)
+        runner.verify_saved_overflow_journal(proof / name, before, name)
+        saved[name] = (before, after)
+        original_hashes.update({str(p.resolve()): digest(p) for p in (proof / name).iterdir() if p.is_file()})
+
+    before, after = saved["journal_success"]
+    changed = copy.deepcopy(after)
+    changed["overflowEntities"][0]["uuid"] = changed["overflowEntities"][1]["uuid"]
+    rejects("saved overflow UUID substituted", lambda: runner.verify_saved_state(before, changed, "journal_success"))
+    changed = copy.deepcopy(after)
+    changed["foreignEntity"]["uuid"] = changed["overflowEntities"][0]["uuid"]
+    rejects("saved foreign entity replaced by owned UUID", lambda: runner.verify_saved_state(before, changed, "journal_success"))
+    changed = copy.deepcopy(before)
+    changed["overflowEntities"][0]["stack"] = copy.deepcopy(changed["overflowEntities"][1]["stack"])
+    # Even a matching before/after pair with valid native images must still bind
+    # the entity payload to its own original planned receipt, not another slot.
+    runner.verify_saved_state(changed, copy.deepcopy(changed), "journal_success")
+    rejects("matching saved images use wrong planned overflow stack",
+            lambda: runner.verify_saved_overflow_journal(proof / "journal_success", changed, "journal_success"))
+    rolled_before, rolled_after = saved["journal_cancel"]
+    changed = copy.deepcopy(rolled_after)
+    changed["overflowEntities"][0]["stack"] = copy.deepcopy(before["overflowEntities"][0]["stack"])
+    rejects("rolled back overflow reappears", lambda: runner.verify_saved_state(rolled_before, changed, "journal_cancel"))
+
+    with tempfile.TemporaryDirectory(prefix="galactifun-saved-entity-controls-") as folder:
+        target = Path(folder) / "journal_success"
+        shutil.copytree(proof / "journal_success", target)
+        intent = next(target.glob("*_overflow_0.intent"))
+        original = intent.read_bytes()
+        altered = bytearray(original[:-32])
+        altered[41] ^= 1
+        intent.write_bytes(altered + hashlib.sha256(altered).digest())
+        rejects("saved overflow intent wrong entity with valid checksum",
+                lambda: runner.verify_saved_overflow_journal(target, before, "journal_success"))
+        intent.write_bytes(original)
+        next(target.glob("*_overflow_0.admitted")).unlink()
+        rejects("saved overflow admission removed",
+                lambda: runner.verify_saved_overflow_journal(target, before, "journal_success"))
+
     log_mutations = {
         "wrong declared transaction cause": full_log.replace(
             "Caused by: java.lang.IllegalStateException: Native overflow item was not admitted exactly",
