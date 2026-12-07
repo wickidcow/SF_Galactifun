@@ -32,6 +32,66 @@ public final class RocketRecoveryFilesystemQualification {
         return result;
     }
 
+    // Independent portable fixture encoder: simulates an existing incident copy
+    // brought from another platform. This is not a journal write or force test.
+    private static byte[] pendingCopy(RocketRecoveryJournal.Site source, RocketRecoveryJournal.Site destination,
+                                      UUID attempt, byte[] image) throws Exception {
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var out = new java.io.DataOutputStream(bytes)) {
+            out.writeInt(0x47465231);
+            for (var site : List.of(source, destination)) {
+                out.writeLong(site.world().getMostSignificantBits());
+                out.writeLong(site.world().getLeastSignificantBits());
+                out.writeInt(site.x());
+                out.writeInt(site.y());
+                out.writeInt(site.z());
+            }
+            out.writeLong(attempt.getMostSignificantBits());
+            out.writeLong(attempt.getLeastSignificantBits());
+            out.writeInt(image.length);
+            out.write(image);
+            out.flush();
+            out.write(MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()));
+        }
+        return bytes.toByteArray();
+    }
+
+    private static void diagnosticCopy(Path root, RocketRecoveryJournal.Site source,
+                                       RocketRecoveryJournal.Site destination, byte[] image) throws Exception {
+        Path directory = root.resolve("diagnostic-copy");
+        try {
+            RocketRecoveryJournal.inspectExisting(directory);
+            throw new AssertionError("Missing diagnostic directory accepted");
+        } catch (IOException expected) {
+            require(!Files.exists(directory), "Diagnostic created a directory");
+        }
+        Files.createDirectory(directory);
+        UUID attempt = UUID.randomUUID();
+        Path pending = directory.resolve(source.world() + "_" + source.x() + "_" + source.y() + "_" + source.z() + ".pending");
+        byte[] record = pendingCopy(source, destination, attempt, image);
+        Files.write(pending, record);
+        var before = hashes(directory);
+        var summaries = RocketRecoveryJournal.inspectExisting(directory);
+        require(summaries.size() == 1 && summaries.getFirst().attempt().equals(attempt), "Diagnostic identity differs");
+        var detail = RocketRecoveryJournal.inspectExisting(directory, source).orElseThrow();
+        require(detail.receipt().source().equals(source) && detail.receipt().destination().equals(destination)
+                && detail.receipt().attempt().equals(attempt) && Arrays.equals(detail.receipt().image(), image)
+                && detail.outcome().isEmpty() && detail.overflow().isEmpty(), "Diagnostic detail differs");
+        require(RocketRecoveryJournal.inspectExisting(directory, destination).isEmpty(), "Unexpected source record");
+        require(before.equals(hashes(directory)), "Diagnostic changed original evidence");
+        byte[] damaged = record.clone();
+        damaged[damaged.length - 1] ^= 1;
+        Files.write(pending, damaged);
+        var damagedBefore = hashes(directory);
+        try {
+            RocketRecoveryJournal.inspectExisting(directory, destination);
+            throw new AssertionError("Site filter concealed corrupt evidence");
+        } catch (IOException expected) {
+            require(damagedBefore.equals(hashes(directory)), "Diagnostic changed corrupt evidence");
+        }
+        System.out.println("OFFLINE_DIAGNOSTIC_COPY_VERIFIED");
+    }
+
     public static void main(String[] args) throws Exception {
         Path root = Path.of(args[0]).toAbsolutePath();
         Files.createDirectory(root);
@@ -53,6 +113,7 @@ public final class RocketRecoveryFilesystemQualification {
                 .mapToObj(i -> new RocketRecoveryImage.Slot(i, new byte[0])).toList();
         byte[] structured = RocketRecoveryImage.encode(new RocketRecoveryImage.Image(payload, payload, payload,
                 List.of(), slots, slots, List.of(new byte[] {7}, new byte[] {8})));
+        diagnosticCopy(root, source, destination, payload);
         // Strict preflight. Failure is a failed qualification, never an allowed fallback.
         new RocketRecoveryJournal(root.resolve("preflight"));
         System.out.println("STRICT_DIRECTORY_FORCE_PASSED");
@@ -105,6 +166,21 @@ public final class RocketRecoveryFilesystemQualification {
                 throw new AssertionError("Duplicate pending accepted");
             } catch (java.nio.file.FileAlreadyExistsException expected) {
                 // Exact prior evidence must remain untouched.
+            }
+            if (!mode.equals("overflow-partial")) {
+                var diagnostic = RocketRecoveryJournal.inspectExisting(directory, source).orElseThrow();
+                require(Arrays.equals(receipt.image(), diagnostic.receipt().image())
+                        && diagnostic.receipt().attempt().equals(attempt)
+                        && diagnostic.outcome().equals(journal.readOutcome(receipt))
+                        && diagnostic.overflow().equals(journal.readOverflowEvidence(receipt)),
+                        "Offline copy inspection differs from strict reopen: " + mode);
+            } else {
+                try {
+                    RocketRecoveryJournal.inspectExisting(directory, source);
+                    throw new AssertionError("Diagnostic accepted partial admission");
+                } catch (IOException expected) {
+                    // Must not hide or change corrupt evidence.
+                }
             }
             require(before.equals(hashes(directory)), "Evidence modified: " + mode);
             System.out.println("REOPEN_VERIFIED " + mode + " " + before);

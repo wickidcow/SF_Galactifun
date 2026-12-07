@@ -51,6 +51,42 @@ class RocketRecoveryJournalTest {
     }
 
     @Test
+    void offlineDiagnosticRequiresExistingEvidenceAndNeverChangesIt() throws Exception {
+        Path absent = directory.resolve("absent");
+        assertThrows(IOException.class, () -> RocketRecoveryJournal.inspectExisting(absent));
+        assertFalse(Files.exists(absent));
+        var journal = new RocketRecoveryJournal(directory);
+        var receipt = new Receipt(source, destination, UUID.randomUUID(), bytes);
+        journal.prepare(receipt);
+        journal.recordOutcome(receipt, Outcome.UNCERTAIN);
+        var original = new java.util.TreeMap<Path, byte[]>();
+        try (var entries = Files.list(directory)) {
+            for (Path file : entries.toList()) original.put(file, Files.readAllBytes(file));
+        }
+        var summaries = RocketRecoveryJournal.inspectExisting(directory);
+        assertEquals(1, summaries.size());
+        assertEquals(receipt.attempt(), summaries.getFirst().attempt());
+        var detail = RocketRecoveryJournal.inspectExisting(directory, source).orElseThrow();
+        assertArrayEquals(bytes, detail.receipt().image());
+        assertEquals(Optional.of(Outcome.UNCERTAIN), detail.outcome());
+        assertTrue(detail.overflow().isEmpty());
+        assertTrue(RocketRecoveryJournal.inspectExisting(directory, destination).isEmpty());
+        detail.receipt().image()[0] = 42;
+        assertArrayEquals(bytes, detail.receipt().image());
+        try (var entries = Files.list(directory)) {
+            assertEquals(original.keySet(), new java.util.TreeSet<>(entries.toList()));
+        }
+        for (var entry : original.entrySet()) assertArrayEquals(entry.getValue(), Files.readAllBytes(entry.getKey()));
+        Path orphan = directory.resolve("unrecognized");
+        Files.write(orphan, new byte[] {7});
+        assertThrows(IOException.class, () -> RocketRecoveryJournal.inspectExisting(directory));
+        assertThrows(IOException.class, () -> RocketRecoveryJournal.inspectExisting(directory, source));
+        assertThrows(IOException.class, () -> RocketRecoveryJournal.inspectExisting(directory, destination));
+        assertArrayEquals(new byte[] {7}, Files.readAllBytes(orphan));
+        for (var entry : original.entrySet()) assertArrayEquals(entry.getValue(), Files.readAllBytes(entry.getKey()));
+    }
+
+    @Test
     void corruptAndMisnamedEvidenceNeverBecomeFresh() throws Exception {
         var journal = new RocketRecoveryJournal(directory);
         var receipt = new Receipt(source, destination, UUID.randomUUID(), bytes);

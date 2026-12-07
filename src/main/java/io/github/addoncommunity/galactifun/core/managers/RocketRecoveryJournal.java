@@ -43,6 +43,7 @@ public final class RocketRecoveryJournal {
     private static final Object JOURNAL_LOCK = new Object();
     private final Path directory;
     private final Object directoryKey;
+    private final boolean writable;
 
     public record Site(UUID world, int x, int y, int z) {
         public Site {
@@ -73,6 +74,11 @@ public final class RocketRecoveryJournal {
     }
 
     public RocketRecoveryJournal(Path directory) throws IOException {
+        this(directory, true);
+    }
+
+    private RocketRecoveryJournal(Path directory, boolean writable) throws IOException {
+        this.writable = writable;
         this.directory = directory.toAbsolutePath().normalize();
         Path parent = this.directory.getParent();
         if (parent == null) throw new IOException("Missing trusted journal parent");
@@ -80,22 +86,67 @@ public final class RocketRecoveryJournal {
         if (!parentBefore.isDirectory()) throw new IOException("Invalid trusted journal parent");
         // Do not recursively create unforced ancestors. The caller must provision an
         // existing trusted parent; verify directory-force support before creating a leaf.
-        forceDirectory(parent);
-        try {
-            Files.createDirectory(this.directory);
-        } catch (java.nio.file.FileAlreadyExistsException existing) {
-            // Reopening existing evidence is permitted; never replace a file or link.
+        if (writable) {
+            forceDirectory(parent);
+            try {
+                Files.createDirectory(this.directory);
+            } catch (java.nio.file.FileAlreadyExistsException existing) {
+                // Reopening existing evidence is permitted; never replace a file or link.
+            }
         }
         var attributes = Files.readAttributes(this.directory, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (!attributes.isDirectory()) throw new IOException("Invalid journal directory");
         this.directoryKey = attributes.fileKey();
-        forceDirectory(this.directory);
-        forceDirectory(parent);
+        if (writable) {
+            forceDirectory(this.directory);
+            forceDirectory(parent);
+        }
         var parentAfter = Files.readAttributes(parent, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (!parentAfter.isDirectory() || (parentBefore.fileKey() != null && !parentBefore.fileKey().equals(parentAfter.fileKey()))) {
             throw new IOException("Trusted journal parent changed during initialization");
         }
         requireDirectory();
+    }
+
+    /**
+     * Inspect an already existing, offline incident copy even when the filesystem
+     * does not support the writer's strict directory force. Never creates a path
+     * or exposes a writable journal. A missing directory is an error, not an
+     * empty journal. Results are diagnostic only: no admission, replay, refund,
+     * completion, unlock or durability decision may be based on them.
+     */
+    public static List<PendingSummary> inspectExisting(Path directory) throws IOException {
+        synchronized (JOURNAL_LOCK) {
+            return new RocketRecoveryJournal(directory, false).inspectPending();
+        }
+    }
+
+    public record Diagnostic(Receipt receipt, Optional<Outcome> outcome, List<OverflowEvidence> overflow) {
+        public Diagnostic {
+            Objects.requireNonNull(receipt);
+            Objects.requireNonNull(outcome);
+            overflow = List.copyOf(overflow);
+        }
+    }
+
+    /**
+     * Read the exact prepared image and its outcome/overflow evidence from an
+     * existing offline copy. Validate the complete outstanding index first so
+     * orphaned, corrupt or overlapping evidence is not hidden by a site filter.
+     * An absent source in a valid copy is not authority to admit a new launch.
+     */
+    public static Optional<Diagnostic> inspectExisting(Path directory, Site source) throws IOException {
+        Objects.requireNonNull(source);
+        synchronized (JOURNAL_LOCK) {
+            var journal = new RocketRecoveryJournal(directory, false);
+            var index = journal.inspectIndex();
+            if (index.summaries().stream().noneMatch(summary -> summary.source().equals(source))) {
+                return Optional.empty();
+            }
+            Receipt receipt = journal.readPending(source);
+            return Optional.of(new Diagnostic(receipt, journal.readOutcome(receipt),
+                    journal.readOverflowEvidence(receipt)));
+        }
     }
 
     private Path pending(Site source) {
@@ -543,6 +594,7 @@ public final class RocketRecoveryJournal {
     }
 
     private void writeOnce(Path path, byte[] bytes) throws IOException {
+        if (!writable) throw new IOException("Diagnostic journal cannot write evidence");
         requireDirectory();
         try (var channel = FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE,
                 LinkOption.NOFOLLOW_LINKS)) {
