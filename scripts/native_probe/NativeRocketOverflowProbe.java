@@ -180,9 +180,14 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
                 // All observations are durable on disk. Release only the probe's own
                 // tickets; give the normal chunk/tick queue time to drain before the
                 // harness observes completion and sends stop. Do not change watchdogs.
-                if (!Boolean.getBoolean("galactifun.overflow.midTransfer")) world.removePluginChunkTickets(this);
-                Bukkit.getScheduler().runTaskLater(this, () ->
+                Runnable complete = () -> Bukkit.getScheduler().runTaskLater(this, () ->
                         getLogger().info("NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=" + productionCount + " actualFinishLaunch=true"), 40L);
+                if (Boolean.getBoolean("galactifun.overflow.midTransfer")) {
+                    persistMidTransferFixtureBaseline(world, cases, complete);
+                } else {
+                    world.removePluginChunkTickets(this);
+                    complete.run();
+                }
                 return;
             }
             int sourceX = (2048 + 64 * index) >> 4;
@@ -205,6 +210,35 @@ public final class NativeRocketOverflowProbe extends JavaPlugin implements Liste
         } catch (Throwable failure) {
             getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
         }
+    }
+
+    // Fixture preparation only: acknowledge a real core inventory save before
+    // the harness independently reads committed SQLite and permits the crash.
+    // Never wait on a future on the owner thread or save after transfer starts.
+    private void persistMidTransferFixtureBaseline(World world, List<String> cases, Runnable complete) {
+        if (!Bukkit.isPrimaryThread()) throw new AssertionError("Baseline save requires owner thread");
+        var controller = Slimefun.getDatabaseManager().getBlockDataController();
+        var saves = new ArrayList<java.util.concurrent.CompletableFuture<Void>>();
+        for (String name : List.of("journal_success", "journal_cancel", "journal_outcome_conflict", "journal_mid_transfer")) {
+            int index = cases.indexOf(name);
+            if (index < 0) throw new AssertionError("Missing baseline fixture: " + name);
+            var location = new Location(world, 2048 + 64 * index, 80, 256);
+            if (!world.isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4))
+                throw new AssertionError("Baseline fixture chunk not loaded: " + name);
+            var data = controller.getBlockData(location);
+            if (data == null || !"LAUNCH_PAD_CORE".equals(data.getSfId()) || data.getBlockMenu() == null)
+                throw new AssertionError("Baseline fixture pad not attached: " + name);
+            saves.add(controller.saveBlockInventoryAsync(data));
+        }
+        java.util.concurrent.CompletableFuture.allOf(saves.toArray(new java.util.concurrent.CompletableFuture<?>[0]))
+                .whenComplete((ignored, failure) -> Bukkit.getScheduler().runTask(this, () -> {
+                    if (failure != null) {
+                        getLogger().log(java.util.logging.Level.SEVERE, "NATIVE_OVERFLOW_FIXTURE_INCOMPLETE", failure);
+                        return;
+                    }
+                    getLogger().info("NATIVE_MID_TRANSFER_STORAGE_BASELINE_ACKNOWLEDGED pads=4");
+                    complete.run();
+                }));
     }
 
     private void loadFixtureChunk(World world, int x, int z, Runnable continuation) {

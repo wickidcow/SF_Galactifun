@@ -197,6 +197,17 @@ def controls(proof, log, evidence):
     ):
         rejects(label, lambda: runner.validate_abrupt_exit(code, log, marker))
 
+    ack = 'NATIVE_MID_TRANSFER_STORAGE_BASELINE_ACKNOWLEDGED pads=4'
+    runner.require_mid_transfer_baseline_acknowledgement(ack + '\n' + marker, marker)
+    for label, changed in (
+        ('missing initial core save acknowledgement', marker),
+        ('partial initial core save acknowledgement', ack.replace('pads=4', 'pads=3') + '\n' + marker),
+        ('late initial core save acknowledgement', marker + '\n' + ack),
+        ('duplicate initial core save acknowledgement', ack + '\n' + ack + '\n' + marker),
+        ('transfer before initial core save qualification', ack + '\n' + marker + '\nNATIVE_MID_TRANSFER_KILL_BOUNDARY'),
+    ):
+        rejects(label, lambda: runner.require_mid_transfer_baseline_acknowledgement(changed, marker))
+
     # Independent SQLite prerequisite controls use a disposable database only.
     # The real server database is inspected read-only, never seeded by this oracle.
     import sqlite3

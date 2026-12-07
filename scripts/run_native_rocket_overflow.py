@@ -254,6 +254,15 @@ def verify_direct_inventory_transfers(probe):
     return result
 
 
+def require_mid_transfer_baseline_acknowledgement(output, marker):
+    ack = 'NATIVE_MID_TRANSFER_STORAGE_BASELINE_ACKNOWLEDGED pads=4'
+    require(output.count(ack) == 1 and output.count(marker) == 1
+            and output.index(ack) < output.index(marker)
+            and 'NATIVE_MID_TRANSFER_KILL_BOUNDARY' not in output
+            and 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' not in output,
+            'Initial core inventory saves not acknowledged before crash preparation')
+
+
 def saved_receipt_hashes(probe, names):
     original = {}
     for name in names:
@@ -565,6 +574,8 @@ def main():
                 require(process.poll() is None and output.count(marker) == 1
                         and 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE' not in output,
                         'Cannot kill before all native transfer observations complete')
+                if args.mid_transfer:
+                    require_mid_transfer_baseline_acknowledgement(output, marker)
                 pre_kill = saved_receipt_hashes(probe, names)
                 require('Saved the game' not in output, 'Unexpected prior save acknowledgement')
                 process.stdin.write(b'save-all flush\n')
