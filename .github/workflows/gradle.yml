@@ -2,7 +2,7 @@ name: Build Galactifun
 
 on:
   push:
-    branches: [master]
+    branches: [master, fix/rocket-recovery-journal-20261206]
     tags: ['v*']
   pull_request:
     branches: [master]
@@ -210,6 +210,62 @@ jobs:
             !.ci/overflow/server/libraries/**
             !.ci/overflow/server/versions/**
             !.ci/overflow/server/cache/**
+          include-hidden-files: true
+          if-no-files-found: warn
+
+      - name: Native abrupt process recovery after explicit world save
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/run_native_rocket_overflow.py \
+            --mode fixed \
+            --work .ci/overflow-abrupt \
+            --paper .ci/overflow/paper-26.3-273.jar \
+            --addon "dist/${OUTPUT_NAME}" \
+            --core .ci/Slimefun-Legacy4.1.83.jar \
+            --source-commit "$(git rev-parse HEAD)" \
+            --source-tree "$(git rev-parse HEAD^{tree})" \
+            --addon-sha256 "$(sha256sum "dist/${OUTPUT_NAME}" | cut -d' ' -f1)" \
+            --require-clean-runtime --abrupt-after-save
+      - name: Retain abrupt native proof and failed state
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: paper-26.3-native-overflow-abrupt
+          path: |
+            .ci/overflow-abrupt/
+            !.ci/overflow-abrupt/server/libraries/**
+            !.ci/overflow-abrupt/server/versions/**
+            !.ci/overflow-abrupt/server/cache/**
+          include-hidden-files: true
+          if-no-files-found: warn
+
+      - name: Native abrupt process recovery during real in-flight transfer
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/run_native_rocket_overflow.py \
+            --mode fixed \
+            --work .ci/overflow-mid-transfer \
+            --paper .ci/overflow/paper-26.3-273.jar \
+            --addon "dist/${OUTPUT_NAME}" \
+            --core .ci/Slimefun-Legacy4.1.83.jar \
+            --source-commit "$(git rev-parse HEAD)" \
+            --source-tree "$(git rev-parse HEAD^{tree})" \
+            --addon-sha256 "$(sha256sum "dist/${OUTPUT_NAME}" | cut -d' ' -f1)" \
+            --require-clean-runtime --abrupt-after-save --mid-transfer
+      - name: Retain in-flight native proof and failed state
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: paper-26.3-native-overflow-mid-transfer
+          path: |
+            .ci/overflow-mid-transfer/
+            !.ci/overflow-mid-transfer/server/libraries/**
+            !.ci/overflow-mid-transfer/server/versions/**
+            !.ci/overflow-mid-transfer/server/cache/**
           include-hidden-files: true
           if-no-files-found: warn
 

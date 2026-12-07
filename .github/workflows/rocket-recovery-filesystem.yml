@@ -1,0 +1,55 @@
+name: Strict rocket recovery filesystem qualification
+on:
+  push:
+    branches: [fix/rocket-recovery-journal-20261206]
+permissions:
+  contents: read
+jobs:
+  filesystem:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Compile exact production journal and abrupt fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path .ci/fs-classes,.ci/fs-evidence | Out-Null
+          git rev-parse HEAD | Out-File .ci/fs-evidence/commit.txt
+          git rev-parse 'HEAD^{tree}' | Out-File .ci/fs-evidence/tree.txt
+          $main = 'src/main/java/io/github/addoncommunity/galactifun/core/managers/'
+          $test = 'src/test/java/io/github/addoncommunity/galactifun/core/managers/'
+          $sources = @(
+            "${main}RocketRecoveryJournal.java",
+            "${main}RocketRecoveryImage.java",
+            "${main}RocketRecoveryObservation.java",
+            "${main}NativeRecoveryItemImage.java",
+            "${test}RocketRecoveryCrashFixture.java",
+            "${test}RocketRecoveryFilesystemQualification.java"
+          )
+          Get-FileHash -Algorithm SHA256 $sources | Format-List | Out-File .ci/fs-evidence/source-hashes.txt
+          javac --release 21 -Xlint:all -Werror -d .ci/fs-classes $sources
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Strict force and six abrupt child-JVM reopen cases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          java -cp .ci/fs-classes io.github.addoncommunity.galactifun.core.managers.RocketRecoveryFilesystemQualification .ci/fs-evidence/records 2>&1 | Tee-Object -FilePath .ci/fs-evidence/qualification.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Quiet -SimpleMatch 'STRICT_FILESYSTEM_QUALIFIED cases=6' .ci/fs-evidence/qualification.log)) { throw 'Strict qualification marker absent' }
+      - name: Retain platform qualification and failed evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rocket-recovery-filesystem-${{ matrix.os }}
+          path: .ci/fs-evidence/
+          if-no-files-found: error
+          include-hidden-files: true

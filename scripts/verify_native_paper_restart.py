@@ -168,7 +168,7 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
     if "NATIVE_RESTART_MENU_READINESS_FAIL" in output:
         raise RuntimeError(f"Native restart menus were not ready on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if cycle == 2 and (output.count("NATIVE_RESTART_MENU_WINDOW dataLoaded=true menuPresent=false") != 1
-                      or output.count("NATIVE_RESTART_MENUS_READY pads=13 controlledWindowObserved=true fuel=LAVA_BUCKET:1:") != 1):
+                      or output.count("NATIVE_RESTART_MENUS_READY pads=15 controlledWindowObserved=true fuel=LAVA_BUCKET:1:") != 1):
         raise RuntimeError("Native loaded-flag/menu-publication window was not characterized")
     if "NATIVE_ALIEN_POLICY_FAIL" in output or "NATIVE_ALIEN_POLICY_PASS" not in output:
         raise RuntimeError(f"Real native Martian/Titan King distance policy failed on cycle {cycle}; tail:\n" + "".join(lines[-75:]))
@@ -186,7 +186,13 @@ def run_server(workdir: Path, paper_jar: Path, evidence: Path, cycle: int) -> No
         raise RuntimeError(f"Native rocket source debit rollback witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_DESTINATION_TRANSACTION_PASS insertBefore=true insertAfter=true sourceBefore=true sourceAfter=true success=true capacity=true metadataExact=true") != 1:
         raise RuntimeError(f"Native rocket destination transaction witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
-    if output.count("NATIVE_ROCKET_DESTINATION_RESTART_PASS ") != (8 if cycle == 2 else 0):
+    if output.count("NATIVE_ROCKET_REPLACED_SOURCE_PASS cargoRestored=true releaseDenied=true foreignSourcePreserved=true") != 1:
+        raise RuntimeError(f"Native replaced-source cargo/release witness failed on cycle {cycle}")
+    if output.count("NATIVE_ROCKET_RESTORATION_CONFLICT_PASS cargoDebitRetained=true returnedImagePreserved=true releaseDenied=true") != 1:
+        raise RuntimeError(f"Native stale delivery conflict witness failed on cycle {cycle}")
+    if output.count("NATIVE_ROCKET_FOREIGN_RESTORE_DATA_PASS metadataPreserved=true cargoDebitRetained=true releaseDenied=true") != 1:
+        raise RuntimeError(f"Native foreign source restoration witness failed on cycle {cycle}")
+    if output.count("NATIVE_ROCKET_DESTINATION_RESTART_PASS ") != (10 if cycle == 2 else 0):
         raise RuntimeError(f"Native rocket destination restart witness failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))
     if output.count("NATIVE_ROCKET_FOREIGN_DESTINATION_PASS laterSlotPreserved=true rollbackRefused=true") != 1:
         raise RuntimeError(f"Native foreign destination preservation failed on cycle {cycle}; tail:\n" + "".join(lines[-100:]))

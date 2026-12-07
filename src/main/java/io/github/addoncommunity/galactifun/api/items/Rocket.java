@@ -526,7 +526,7 @@ public abstract class Rocket extends SlimefunItem implements RecipeDisplayItem {
         } catch (RocketCargoTransfer.TransferException failure) {
             Galactifun.instance().getLogger().log(java.util.logging.Level.SEVERE,
                     "Rocket cargo transfer failed at " + sourceLocation, failure);
-            if (failure.rollbackComplete()) {
+            if (failure.mayReleaseLaunch()) {
                 releaseLaunch(rocket, attempt);
                 Messages.red(p, "Launch aborted because the cargo could not be delivered. Original cargo restored.");
             } else {

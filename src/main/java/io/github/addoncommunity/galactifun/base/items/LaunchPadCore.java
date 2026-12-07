@@ -221,6 +221,7 @@ public final class LaunchPadCore extends TickingMenuBlock {
         private final String padId;
         private final Map<Integer, ItemStack> before = new LinkedHashMap<>();
         private boolean debitAttempted;
+        private final CargoDebitPlan<ItemStack> debitPlan;
 
         private CargoSnapshot(Block pad, BlockMenu menu) {
             this.pad = pad;
@@ -234,6 +235,9 @@ public final class LaunchPadCore extends TickingMenuBlock {
                     before.put(slot, emptyCargo(item) ? null : item.clone());
                 }
             }
+            debitPlan = menu == null ? null : new CargoDebitPlan<>(before, this::samePad,
+                    menu::getItemInSlot, (slot, item) -> menu.replaceExistingItem(slot, item),
+                    LaunchPadCore::emptyCargo, LaunchPadCore::sameCargo, ItemStack::clone);
         }
 
         @Nonnull
@@ -241,28 +245,36 @@ public final class LaunchPadCore extends TickingMenuBlock {
             return before.values().stream().filter(Objects::nonNull).map(ItemStack::clone).toList();
         }
 
+        /** Exact prepared physical cargo slot bytes, including explicit empty slots. */
+        public List<io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage.Slot> recoverySlots() {
+            if (menu == null || before.size() != CARGO_SLOTS.length) {
+                throw new IllegalStateException("Recovery requires all physical cargo slots");
+            }
+            return before.entrySet().stream().map(entry ->
+                    new io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage.Slot(
+                            entry.getKey(), entry.getValue() == null ? new byte[0] : entry.getValue().serializeAsBytes()))
+                    .toList();
+        }
+
+        public boolean matchesPrepared() {
+            if (debitAttempted || menu == null || !samePad()) return false;
+            for (var entry : before.entrySet()) {
+                if (!sameCargo(entry.getValue(), menu.getItemInSlot(entry.getKey()))) return false;
+            }
+            return true;
+        }
+
         public void debit() {
             if (debitAttempted) throw new IllegalStateException("Cargo snapshot was already debited");
-            if (menu == null) return;
-            if (SFStorage.menu(pad) != menu) throw new IllegalStateException("Launch pad menu changed");
-            for (var entry : before.entrySet()) {
-                if (!sameCargo(entry.getValue(), menu.getItemInSlot(entry.getKey()))) {
-                    throw new IllegalStateException("Cargo changed after launch preparation");
-                }
-            }
+            if (debitPlan == null) return;
             debitAttempted = true;
-            debitVisibleCargo(menu::getItemInSlot, (slot, item) -> menu.replaceExistingItem(slot, item));
+            // The outer transfer owns rollback, after landing and overflow compensation.
+            debitPlan.debit();
         }
 
         /** Recheck ownership and all physical cargo slots after synchronous external callbacks. */
         public boolean matchesDebited() {
-            if (!samePad()) return false;
-            if (menu == null) return true;
-            if (!debitAttempted) return false;
-            for (int slot : CARGO_SLOTS) {
-                if (!emptyCargo(menu.getItemInSlot(slot))) return false;
-            }
-            return true;
+            return debitPlan == null ? samePad() : debitPlan.matchesDebited();
         }
 
         private boolean samePad() {
@@ -274,24 +286,7 @@ public final class LaunchPadCore extends TickingMenuBlock {
 
         /** Never overwrite a foreign stack or a replacement pad/menu. */
         public boolean restore() {
-            if (!debitAttempted || menu == null) return true;
-            if (!samePad()) return false;
-            boolean restored = true;
-            for (var entry : before.entrySet()) {
-                try {
-                    ItemStack current = menu.getItemInSlot(entry.getKey());
-                    if (sameCargo(entry.getValue(), current)) continue;
-                    if (!emptyCargo(current) || entry.getValue() == null) {
-                        restored = false;
-                        continue;
-                    }
-                    menu.replaceExistingItem(entry.getKey(), entry.getValue().clone());
-                    if (!sameCargo(entry.getValue(), menu.getItemInSlot(entry.getKey()))) restored = false;
-                } catch (RuntimeException failure) {
-                    restored = false;
-                }
-            }
-            return restored;
+            return debitPlan == null || debitPlan.restore();
         }
     }
 

@@ -3,6 +3,15 @@ package io.github.addoncommunity.galactifun.util;
 import io.github.addoncommunity.galactifun.base.items.LaunchPadCore;
 import io.github.addoncommunity.galactifun.Galactifun;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import io.github.addoncommunity.galactifun.core.managers.RocketRecoveryJournal;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.TreeMap;
+import io.github.addoncommunity.galactifun.core.managers.RocketRecoveryImage;
+import io.papermc.paper.datacomponent.DataComponentTypes;
+import org.bukkit.block.BlockFace;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -18,6 +27,7 @@ import org.bukkit.block.Chest;
 import org.bukkit.block.Skull;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.BlockStateMeta;
 import org.bukkit.entity.Item;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -35,45 +45,81 @@ public final class RocketCargoTransfer {
 
     /** Returns ordinary capacity leftovers only after source removal and destination commit. */
     public static List<ItemStack> transfer(Block rocket, Inventory destination, List<ItemStack> retainedPayload) {
-        return transferPrepared(rocket, destination, retainedPayload, null, null);
+        return transferPrepared(rocket, destination, retainedPayload, null, null, null);
     }
 
     /** Preserves overflow gameplay while guarding native admission before source removal. */
     public static void transferWithDrops(Block rocket, Block landingBlock, Inventory destination,
                                          List<ItemStack> retainedPayload) {
         transferPrepared(rocket, destination, retainedPayload, landingBlock,
-                landingBlock.getLocation().add(0.5, 1, 0.5));
+                landingBlock.getLocation().add(0.5, 1, 0.5), null);
+    }
+
+    // Isolated until durable normal completion and startup reservation enforcement are implemented.
+    private static void transferWithRecovery(Block rocket, Block landingBlock, Inventory destination,
+                                             List<ItemStack> retainedPayload, RocketRecoveryJournal journal) {
+        if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("Recovery requires the Paper owner thread");
+        java.util.Objects.requireNonNull(journal);
+        transferPrepared(rocket, destination, retainedPayload, landingBlock,
+                landingBlock.getLocation().add(0.5, 1, 0.5), journal);
+    }
+
+    private static RocketRecoveryJournal.Site site(Block block) {
+        return new RocketRecoveryJournal.Site(block.getWorld().getUID(), block.getX(), block.getY(), block.getZ());
+    }
+
+    private record Recovery(RocketRecoveryJournal journal, RocketRecoveryJournal.Receipt receipt) {
+        void outcome(RocketRecoveryJournal.Outcome result) {
+            try { journal.recordOutcome(receipt, result); }
+            catch (IOException failure) { throw new UncheckedIOException(failure); }
+        }
+
+        void overflow(int index, Item item, boolean admitted) {
+            try {
+                byte[] bytes = itemBytes(item.getItemStack());
+                if (admitted) journal.recordOverflowAdmission(receipt, index, item.getWorld().getUID(), item.getUniqueId(), bytes);
+                else journal.recordOverflowIntent(receipt, index, item.getWorld().getUID(), item.getUniqueId(), bytes);
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        }
     }
 
     private static List<ItemStack> transferPrepared(Block rocket, Inventory destination, List<ItemStack> retainedPayload,
-                                                    Block landingBlock, Location dropLocation) {
+                                                    Block landingBlock, Location dropLocation, RocketRecoveryJournal journal) {
         SourceSnapshot source;
         LaunchPadCore.CargoSnapshot cargo;
         LandingPlan landing;
         DropPlan drops;
+        Recovery recovery = null;
         try {
             source = new SourceSnapshot(rocket);
             cargo = LaunchPadCore.snapshotVisibleCargo(rocket);
-            List<ItemStack> delivery = new ArrayList<>();
-            retainedPayload.forEach(item -> delivery.add(item.clone()));
+            List<ItemStack> retained = retainedPayload.stream().map(ItemStack::clone).toList();
+            List<ItemStack> delivery = new ArrayList<>(retained);
             delivery.addAll(cargo.items());
             landing = new LandingPlan(destination, delivery, landingBlock);
-            drops = dropLocation == null ? null : new DropPlan(dropLocation, landing.leftovers);
-        } catch (RuntimeException preparationFailure) {
-            // All constructors/preparation precede the guarded first physical mutation.
-            throw new TransferException(preparationFailure, true);
+            if (journal != null) {
+                byte[] image = capturePreparedImage(rocket, landingBlock, destination, source, cargo, landing, retained);
+                var receipt = new RocketRecoveryJournal.Receipt(site(rocket), site(landingBlock), UUID.randomUUID(), image);
+                journal.prepare(receipt);
+                recovery = new Recovery(journal, receipt);
+            }
+            drops = dropLocation == null ? null : new DropPlan(dropLocation, landing.leftovers, recovery);
+        } catch (IOException | RuntimeException preparationFailure) {
+            // A failed journal write may have created a partial reservation; do not authorize unlock.
+            RuntimeException cause = preparationFailure instanceof RuntimeException runtime ? runtime : new UncheckedIOException((IOException) preparationFailure);
+            throw new TransferException(cause, journal == null);
         }
         boolean removingSource = false;
         try {
             if (!source.matches()) throw new IllegalStateException("Rocket changed after launch preparation");
             cargo.debit();
             landing.apply();
-            if (drops != null) {
-                drops.apply();
-                landing.verifyAfter();
-                if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during overflow delivery");
-                drops.verifyAdmitted();
-            }
+            if (drops != null) drops.apply();
+            landing.verifyAfter();
+            if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during overflow delivery");
+            if (drops != null) drops.verifyAdmitted();
             if (!source.matches()) throw new IllegalStateException("Rocket changed during destination insertion");
             removingSource = true;
             rocket.setType(Material.AIR);
@@ -84,54 +130,240 @@ public final class RocketCargoTransfer {
             if (!rocket.getType().isAir() || SFStorage.hasData(rocket)) {
                 throw new IllegalStateException("Rocket source was not removed");
             }
-            if (drops != null) {
-                landing.verifyAfter();
-                if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during source removal");
-                drops.verifyAdmitted();
-            }
-            return landing.leftovers;
+            landing.verifyAfter();
+            if (!cargo.matchesDebited()) throw new IllegalStateException("Debited cargo changed during source removal");
+            if (drops != null) drops.verifyAdmitted();
         } catch (RuntimeException failure) {
             boolean dropsRestored = drops == null || drops.rollback(failure);
             boolean restored = landing.rollback(failure) && dropsRestored;
+            if (restored) restored = deliveryStillRolledBack(landing, drops, failure);
             // Restoring source while a destination write is unaccounted for can duplicate cargo.
             // Keep the launch locked for operator inspection if any rollback is uncertain.
             if (restored) {
-                if (removingSource) restored = source.restore(failure);
-                if (restored && drops != null) {
+                boolean sourceOwned = !removingSource || source.restore(failure);
+                if (sourceOwned) {
                     try {
-                        // A foreign replacement must not reach finishLaunch's releaseLaunch,
-                        // which clears the original attempt's persisted launch flags.
-                        restored = source.matches();
+                        sourceOwned = source.matches();
+                    } catch (RuntimeException verificationFailure) {
+                        failure.addSuppressed(verificationFailure);
+                        sourceOwned = false;
+                    }
+                }
+                boolean cargoRestored = false;
+                // Before source removal, the cargo belongs to the independently
+                // guarded original pad/menu, not the possibly replaced skull.
+                // Restore only our attempted debits after proven delivery rollback.
+                // A source conflict must still deny launch release, even when
+                // the pad cargo is restored. After an attempted source removal,
+                // retain the stricter requirement to recover the original source.
+                if ((sourceOwned || !removingSource) && deliveryStillRolledBack(landing, drops, failure)) {
+                    try {
+                        cargoRestored = cargo.restore();
+                    } catch (RuntimeException rollbackFailure) {
+                        failure.addSuppressed(rollbackFailure);
+                    }
+                }
+                restored = sourceOwned && cargoRestored;
+                if (restored) {
+                    try {
+                        // Cargo compensation may itself invoke external code.
+                        restored = source.matches() && deliveryStillRolledBack(landing, drops, failure);
                     } catch (RuntimeException verificationFailure) {
                         failure.addSuppressed(verificationFailure);
                         restored = false;
                     }
                 }
-                if (restored) {
-                    try {
-                        restored = cargo.restore();
-                    } catch (RuntimeException rollbackFailure) {
-                        failure.addSuppressed(rollbackFailure);
-                        restored = false;
-                    }
+            }
+            if (recovery != null) {
+                try {
+                    recovery.outcome(restored ? RocketRecoveryJournal.Outcome.ROLLED_BACK_IN_MEMORY : RocketRecoveryJournal.Outcome.UNCERTAIN);
+                } catch (RuntimeException journalFailure) {
+                    failure.addSuppressed(journalFailure);
                 }
+                // Physical rollback is not durable completion. Even a successful
+                // rollback outcome retains a pending reservation across restart.
+                // Never let this path authorize releaseLaunch or a new attempt.
+                throw new TransferException(failure, restored, false);
             }
             throw new TransferException(failure, restored);
         } finally {
             if (drops != null) drops.close();
         }
+        // A result-write failure after physical commit must never trigger physical rollback.
+        if (recovery != null) {
+            try { recovery.outcome(RocketRecoveryJournal.Outcome.COMMITTED_IN_MEMORY); }
+            catch (RuntimeException failure) { throw new TransferException(failure, false); }
+        }
+        return landing.leftovers;
+    }
+
+    // A later native callback can invalidate earlier rollback observations. Never
+    // compensate source cargo against stale delivery evidence or repeat delivery writes.
+    private static boolean deliveryStillRolledBack(LandingPlan landing, DropPlan drops, RuntimeException failure) {
+        try {
+            return landing.matchesBefore() && (drops == null || drops.matchesRolledBack());
+        } catch (RuntimeException verificationFailure) {
+            failure.addSuppressed(verificationFailure);
+            return false;
+        }
+    }
+
+    /**
+     * Read-only preparation exercised by the native recovery probe. Not yet used for
+     * live admission: the persistent journal and entity receipts must be integrated first.
+     */
+    private static byte[] captureRecoveryImage(Block rocket, Block landingBlock, Inventory destination,
+                                               List<ItemStack> retainedPayload) throws IOException {
+        if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("Recovery capture requires the Paper owner thread");
+        SourceSnapshot source = new SourceSnapshot(rocket);
+        LaunchPadCore.CargoSnapshot cargo = LaunchPadCore.snapshotVisibleCargo(rocket);
+        List<ItemStack> retained = retainedPayload.stream().map(ItemStack::clone).toList();
+        List<ItemStack> delivery = new ArrayList<>(retained);
+        delivery.addAll(cargo.items());
+        LandingPlan landing = new LandingPlan(destination, delivery, landingBlock);
+        return capturePreparedImage(rocket, landingBlock, destination, source, cargo, landing, retained);
+    }
+
+    private static byte[] capturePreparedImage(Block rocket, Block landingBlock, Inventory destination,
+                                               SourceSnapshot source, LaunchPadCore.CargoSnapshot cargo,
+                                               LandingPlan landing, List<ItemStack> retained) throws IOException {
+        Block pad = rocket.getRelative(BlockFace.DOWN);
+        ItemStack visual = new ItemStack(source.skull.getType());
+        if (source.skull.getProfile() != null) {
+            visual.setData(DataComponentTypes.PROFILE, source.skull.getProfile());
+        }
+        byte[] sourceImage = blockImage(rocket, source.id, source.data,
+                source.skull.getPersistentDataContainer().serializeToBytes(), itemBytes(visual));
+        byte[] padImage = capturePadImage(pad);
+        byte[] landingImage = captureLandingImage(landingBlock);
+        var image = new RocketRecoveryImage.Image(sourceImage, padImage, landingImage, cargo.recoverySlots(),
+                indexed(landing.before), indexed(landing.after),
+                landing.leftovers.stream().map(RocketCargoTransfer::itemBytes).toList(),
+                java.util.Optional.of(retained.stream().map(RocketCargoTransfer::itemBytes).toList()));
+        if (!source.matches() || !landing.attached() || !cargo.matchesPrepared()) {
+            throw new IllegalStateException("Recovery capture changed during preparation");
+        }
+        for (int i = 0; i < landing.before.length; i++) {
+            if (!same(landing.before[i], destination.getItem(i))) {
+                throw new IllegalStateException("Landing changed during recovery capture");
+            }
+        }
+        // Cargo attachment alone does not verify the non-cargo fuel slot or block metadata.
+        // Never accept a mixed before-image if a native reader changes those during capture.
+        if (!Arrays.equals(padImage, capturePadImage(pad))
+                || !Arrays.equals(landingImage, captureLandingImage(landingBlock))) {
+            throw new IllegalStateException("Pad or landing metadata changed during recovery capture");
+        }
+        // Validate the complete typed plan before journaling or any debit.
+        // This is not proof of physical delivery or durable completion.
+        io.github.addoncommunity.galactifun.core.managers.RocketRecoveryObservation.verifyPreparedConservation(image);
+        return RocketRecoveryImage.encode(image);
+    }
+
+    private static byte[] capturePadImage(Block pad) throws IOException {
+        var data = SFStorage.data(pad.getLocation());
+        var menu = SFStorage.menu(pad);
+        if (data == null || menu == null) throw new IllegalStateException("Recovery capture requires attached pad");
+        var extra = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(extra)) {
+            out.writeInt(0x47465031); // GFP1: indexed non-cargo menu slots, including physical fuel.
+            out.writeInt(18);
+            for (int slot = 36; slot < 54; slot++) {
+                out.writeInt(slot);
+                writeBytes(out, itemBytes(menu.getItemInSlot(slot)));
+            }
+        }
+        byte[] pdc = pad.getState() instanceof org.bukkit.block.TileState tile
+                ? tile.getPersistentDataContainer().serializeToBytes() : new byte[0];
+        return blockImage(pad, data.getSfId(), Map.copyOf(data.getAllData()), pdc, extra.toByteArray());
+    }
+
+    private static byte[] captureLandingImage(Block landing) throws IOException {
+        if (!(landing.getState() instanceof Chest chest) || !chest.isPlaced()) {
+            throw new IllegalStateException("Recovery capture requires attached chest");
+        }
+        // Preserve a native detached block-state image rather than flattening typed locks
+        // into deprecated string keys or guessing at the server's NBT representation.
+        ItemStack snapshot = new ItemStack(chest.getType());
+        if (!(snapshot.getItemMeta() instanceof BlockStateMeta meta)) {
+            throw new IllegalStateException("Landing chest has no native block-state item representation");
+        }
+        meta.setBlockState(chest);
+        if (!snapshot.setItemMeta(meta)) throw new IllegalStateException("Landing snapshot metadata rejected");
+        return blockImage(landing, "", Map.of(), chest.getPersistentDataContainer().serializeToBytes(), itemBytes(snapshot));
+    }
+
+    private static byte[] blockImage(Block block, String id, Map<String, String> data,
+                                     byte[] pdc, byte[] extra) throws IOException {
+        var buffer = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(buffer)) {
+            out.writeInt(0x47464232); // GFB2: identity, block data, SF strings, PDC, complete scoped extra image.
+            UUID world = block.getWorld().getUID();
+            out.writeLong(world.getMostSignificantBits());
+            out.writeLong(world.getLeastSignificantBits());
+            out.writeInt(block.getX());
+            out.writeInt(block.getY());
+            out.writeInt(block.getZ());
+            writeBytes(out, block.getBlockData().getAsString().getBytes(StandardCharsets.UTF_8));
+            writeBytes(out, id.getBytes(StandardCharsets.UTF_8));
+            out.writeInt(data.size());
+            for (var entry : new TreeMap<>(data).entrySet()) {
+                writeBytes(out, entry.getKey().getBytes(StandardCharsets.UTF_8));
+                writeBytes(out, entry.getValue().getBytes(StandardCharsets.UTF_8));
+            }
+            writeBytes(out, pdc);
+            writeBytes(out, extra);
+        }
+        return buffer.toByteArray();
+    }
+
+    private static void writeBytes(DataOutputStream out, byte[] bytes) throws IOException {
+        out.writeInt(bytes.length);
+        out.write(bytes);
+    }
+
+    private static byte[] itemBytes(ItemStack item) {
+        return empty(item) ? new byte[0] : item.serializeAsBytes();
+    }
+
+    private static List<RocketRecoveryImage.Slot> indexed(ItemStack[] items) {
+        var slots = new ArrayList<RocketRecoveryImage.Slot>(items.length);
+        for (int i = 0; i < items.length; i++) {
+            slots.add(new RocketRecoveryImage.Slot(i, itemBytes(items[i])));
+        }
+        return slots;
     }
 
     public static final class TransferException extends IllegalStateException {
-        private final boolean rollbackComplete;
+        private final boolean physicalRollbackComplete;
+        private final boolean releaseAllowed;
 
         private TransferException(RuntimeException cause, boolean rollbackComplete) {
-            super("Rocket cargo transfer failed; rollback complete=" + rollbackComplete, cause);
-            this.rollbackComplete = rollbackComplete;
+            this(cause, rollbackComplete, rollbackComplete);
         }
 
+        private TransferException(RuntimeException cause, boolean physicalRollbackComplete, boolean releaseAllowed) {
+            super("Rocket cargo transfer failed; rollback complete=" + releaseAllowed, cause);
+            this.physicalRollbackComplete = physicalRollbackComplete;
+            this.releaseAllowed = releaseAllowed;
+        }
+
+        /**
+         * Historical release-safety predicate. Remains equivalent to physical
+         * rollback on the ordinary non-journal path; never grants release for
+         * an outstanding durable reservation.
+         */
         public boolean rollbackComplete() {
-            return rollbackComplete;
+            return mayReleaseLaunch();
+        }
+
+        /** In-memory restoration evidence only, not permission to retry or unlock. */
+        public boolean physicalRollbackComplete() {
+            return physicalRollbackComplete;
+        }
+
+        public boolean mayReleaseLaunch() {
+            return releaseAllowed;
         }
     }
 
@@ -198,6 +430,14 @@ public final class RocketCargoTransfer {
             }
         }
 
+        private boolean matchesBefore() {
+            if (!attached()) return false;
+            for (int slot = 0; slot < before.length; slot++) {
+                if (!same(before[slot], destination.getItem(slot))) return false;
+            }
+            return attached();
+        }
+
         private boolean attached() {
             if (block == null) return true; // Preserve the existing inventory-only transfer API.
             return block.getType() == Material.CHEST && blockState.equals(block.getBlockData())
@@ -246,8 +486,15 @@ public final class RocketCargoTransfer {
         private final List<Drop> planned;
         private final Map<UUID, Drop> captured = new LinkedHashMap<>();
 
+        private final Recovery recovery;
+
         private DropPlan(Location location, List<ItemStack> leftovers) {
+            this(location, leftovers, null);
+        }
+
+        private DropPlan(Location location, List<ItemStack> leftovers, Recovery recovery) {
             this.location = location.clone();
+            this.recovery = recovery;
             planned = leftovers.stream().map(Drop::new).toList();
             if (!planned.isEmpty()) Bukkit.getPluginManager().registerEvents(this, Galactifun.instance());
         }
@@ -262,7 +509,9 @@ public final class RocketCargoTransfer {
         }
 
         private void apply() {
-            for (Drop drop : planned) {
+            for (int index = 0; index < planned.size(); index++) {
+                Drop drop = planned.get(index);
+                final int receiptIndex = index;
                 drop.started = true;
                 Item returned = location.getWorld().dropItemNaturally(location.clone(), drop.expected.clone(), item -> {
                     if (drop.item != null) {
@@ -273,6 +522,7 @@ public final class RocketCargoTransfer {
                     drop.world = item.getWorld();
                     drop.id = item.getUniqueId();
                     captured.put(drop.id, drop);
+                    if (recovery != null) recovery.overflow(receiptIndex, item, false);
                 });
                 if (returned != drop.item || drop.item == null
                         || !location.getWorld().getUID().equals(drop.world.getUID())) {
@@ -281,6 +531,7 @@ public final class RocketCargoTransfer {
                 }
                 drop.verifyAdmitted();
                 drop.admitted = true;
+                if (recovery != null) recovery.overflow(receiptIndex, drop.item, true);
             }
         }
 
@@ -301,6 +552,13 @@ public final class RocketCargoTransfer {
             return restored;
         }
 
+        private boolean matchesRolledBack() {
+            for (Drop drop : planned) {
+                if (!drop.matchesRolledBack()) return false;
+            }
+            return true;
+        }
+
         private void close() {
             HandlerList.unregisterAll(this);
         }
@@ -315,6 +573,7 @@ public final class RocketCargoTransfer {
         private boolean started;
         private boolean admitted;
         private boolean uncertain;
+        private boolean rollbackVerified;
 
         private Drop(ItemStack expected) {
             this.expected = expected.clone();
@@ -336,7 +595,17 @@ public final class RocketCargoTransfer {
             return !item.isValid() && world.getEntity(id) == null;
         }
 
+        private boolean matchesRolledBack() {
+            return rollbackVerified && !uncertain
+                    && (item == null || (absent() && (!admitted || item.isDead())));
+        }
+
         private boolean rollback() {
+            rollbackVerified = rollbackOnce();
+            return rollbackVerified;
+        }
+
+        private boolean rollbackOnce() {
             if (!started) return true;
             if (item == null) return !uncertain; // Native pre-spawn consumer was never reached.
             if (liveExact()) {
@@ -384,12 +653,23 @@ public final class RocketCargoTransfer {
                                 actual.getPersistentDataContainer().serializeToBytes())) {
                     return false;
                 }
-                if (current == null) {
-                    SFStorage.create(block, id);
-                    for (var entry : data.entrySet()) SFStorage.setData(block, entry.getKey(), entry.getValue());
+                // Skull update and native state reads can invoke external callbacks. Do
+                // not recreate data using the ownership observation made before them.
+                var observed = SFStorage.data(block.getLocation());
+                if (observed != current) return false;
+                if (observed != null) return id.equals(observed.getSfId())
+                        && data.equals(observed.getAllData());
+                var created = SFStorage.createRecoveryData(block, id);
+                for (var entry : data.entrySet()) {
+                    if (SFStorage.data(block.getLocation()) != created || !id.equals(created.getSfId())) {
+                        return false;
+                    }
+                    String existing = created.getData(entry.getKey());
+                    if (existing != null && !existing.equals(entry.getValue())) return false;
+                    if (existing == null) created.setData(entry.getKey(), entry.getValue());
                 }
                 var restored = SFStorage.data(block.getLocation());
-                return restored != null && id.equals(restored.getSfId()) && data.equals(restored.getAllData());
+                return restored == created && id.equals(restored.getSfId()) && data.equals(restored.getAllData());
             } catch (RuntimeException | IOException rollbackFailure) {
                 failure.addSuppressed(rollbackFailure);
                 return false;

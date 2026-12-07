@@ -68,6 +68,12 @@ public final class SFStorage {
         controller().createBlock(block.getLocation(), slimefunId);
     }
 
+    // Return the exact created container so recovery never writes through a
+    // location lookup to a different owner. Preserve the public create ABI.
+    static SlimefunBlockData createRecoveryData(Block block, String slimefunId) {
+        return controller().createBlock(block.getLocation(), slimefunId);
+    }
+
     public static void remove(Location location) {
         controller().removeBlock(location);
     }

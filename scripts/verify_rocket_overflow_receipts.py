@@ -4,6 +4,8 @@ import base64
 import collections
 import copy
 import gzip
+import hashlib
+import uuid
 import io
 import json
 from pathlib import Path
@@ -29,7 +31,7 @@ FIXED_CASES = {
     "returned_foreign": {"outcome": "locked", "calls": 2, "events": 2, "cancel_at": 0, "final_cancelled": [], "cause": "Native overflow writer returned a different item", "physical_payload_units": 0, "source_payload_units": 6, "missing_payload_units": 702, "extra_payload_units": 0},
     "transformed": {"outcome": "locked", "calls": 2, "events": 2, "cancel_at": 0, "final_cancelled": [], "cause": "Native overflow item was not admitted exactly", "physical_payload_units": 0, "source_payload_units": 6, "missing_payload_units": 702, "extra_payload_units": 0},
     "disappeared_admitted": {"outcome": "locked", "calls": 2, "events": 2, "cancel_at": 0, "final_cancelled": [2], "cause": "Native overflow item was not admitted exactly", "physical_payload_units": 27, "source_payload_units": 6, "missing_payload_units": 675, "extra_payload_units": 0},
-    "source_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Rocket changed during destination insertion", "physical_payload_units": 0, "source_payload_units": 0, "missing_payload_units": 708, "extra_payload_units": 0},
+    "source_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Rocket changed during destination insertion", "physical_payload_units": 702, "source_payload_units": 0, "missing_payload_units": 6, "extra_payload_units": 0},
     "destination_slot_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Landing inventory changed during insertion", "physical_payload_units": 0, "source_payload_units": 6, "missing_payload_units": 702, "extra_payload_units": 0},
     "destination_block_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Landing chest was detached or replaced", "physical_payload_units": 356, "source_payload_units": 6, "missing_payload_units": 352, "extra_payload_units": 6},
     "destination_chest_replaced": {"outcome": "locked", "calls": 11, "events": 11, "cancel_at": 0, "final_cancelled": [], "cause": "Landing chest was detached or replaced", "physical_payload_units": 356, "source_payload_units": 6, "missing_payload_units": 352, "extra_payload_units": 6},
@@ -191,12 +193,149 @@ def categories(counter, row):
             "rocket": counter[rocket], "total": sum(counter.values())}
 
 
+def verify_recovery_record(root, row):
+    """Read the actual forced GFR1 receipt, independently of the Java recovery codec."""
+    capture = row.get("recoveryCapture", {})
+    require(capture.get("verified") is True and capture.get("journalReopened") is True,
+            "Missing native recovery journal verification")
+    filename = capture.get("journalFile", "")
+    require(isinstance(filename, str) and Path(filename).name == filename and filename.endswith(".pending"),
+            "Invalid recovery receipt filename")
+    path = root / "native-recovery-evidence" / filename
+    require(path.is_file() and not path.is_symlink() and 32 < path.stat().st_size <= 16 * 1024 * 1024 + 256,
+            "Missing or oversized native recovery receipt")
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == capture.get("journalSha256"), "Recovery receipt digest differs")
+    body = raw[:-32]
+    require(hashlib.sha256(body).digest() == raw[-32:], "Recovery receipt checksum differs")
+
+    def decoder(data):
+        stream = io.BytesIO(data)
+        def take(length):
+            require(0 <= length <= len(data) - stream.tell(), "Invalid recovery image length")
+            return stream.read(length)
+        def integer():
+            return struct.unpack(">i", take(4))[0]
+        def blob():
+            return take(integer())
+        def site():
+            return (str(uuid.UUID(bytes=take(16))), integer(), integer(), integer())
+        return stream, take, integer, blob, site
+
+    stream, take, integer, blob, site = decoder(body)
+    require(integer() == 0x47465231, "Wrong recovery journal version")
+    source, destination = site(), site()
+    require(str(uuid.UUID(bytes=take(16))) == capture.get("attempt"), "Recovery attempt differs")
+    image = blob()
+    require(stream.read(1) == b"" and len(image) == capture.get("bytes")
+            and hashlib.sha256(image).hexdigest() == capture.get("sha256"), "Recovery image differs")
+    require(filename == "_".join(map(str, source)) + ".pending", "Recovery source filename differs")
+    stream, take, integer, blob, site = decoder(image)
+    require(integer() == 0x47464932, "Native recovery must capture explicit retained payload")
+    block_images = [blob(), blob(), blob()]
+
+    def block_image(data):
+        block_stream, _, number, value, location = decoder(data)
+        require(number() == 0x47464232, "Wrong recovery block version")
+        position = location()
+        block = value().decode("utf-8")
+        identity = value().decode("utf-8")
+        count = number()
+        require(0 <= count <= 65536, "Invalid recovery SF data count")
+        entries = {}
+        for _ in range(count):
+            key, val = value().decode("utf-8"), value().decode("utf-8")
+            require(key not in entries, "Duplicate recovery SF data key")
+            entries[key] = val
+        pdc, extra = value(), value()
+        require(block_stream.read(1) == b"", "Trailing recovery block bytes")
+        return position, block, identity, entries, pdc, extra
+
+    s, p, d = map(block_image, block_images)
+    require(s[0] == source and d[0] == destination and p[0] == (source[0], source[1], source[2] - 1, source[3]),
+            "Recovery block locations differ")
+    require(s[1] == row["sourceBlockDataBefore"] and s[3] == row["sourceDataBefore"]
+            and s[4] == base64.b64decode(row["skullPdcBefore"], validate=True)
+            and s[5] == base64.b64decode(row["skullProfileBefore"]["bytes"], validate=True),
+            "Recovery source image differs")
+    require(p[1].split("[")[0] == "minecraft:" + row["padTypeBefore"].lower()
+            and p[4] == base64.b64decode(capture["padPdc"], validate=True),
+            "Recovery pad identity differs")
+    pad_stream, _, pad_int, pad_blob, _ = decoder(p[5])
+    require(pad_int() == 0x47465031 and pad_int() == 18
+            and len(capture["padNonCargo"]) == 18, "Recovery pad layout differs")
+    for slot, item in enumerate(capture["padNonCargo"], 36):
+        expected = b"" if item is None else base64.b64decode(item["bytes"], validate=True)
+        require(pad_int() == slot and pad_blob() == expected, "Recovery non-cargo slot differs")
+        if slot == 49:
+            require(item == row["physicalFuelBefore"], "Recovery pad fuel differs")
+    require(pad_stream.read(1) == b"", "Trailing pad metadata")
+    marker = native_stack(capture["padNonCargo"][0])
+    require(nbt(marker).get("id") == (8, "minecraft:paper"), "Missing non-cargo marker")
+    require(d[1].split("[")[0] == "minecraft:chest"
+            and d[4] == base64.b64decode(capture["landingPdc"], validate=True)
+            and d[5] == base64.b64decode(capture["landingStateItem"], validate=True),
+            "Recovery landing block/state differs")
+    require(nbt(d[4]).get("nativerocketoverflowprobe:landing") is not None,
+            "Missing landing PDC witness")
+    require(nbt(d[5]).get("id") == (8, "minecraft:chest"), "Missing native chest state item")
+
+    def stacks(items):
+        return [b"" if item is None else base64.b64decode(item["bytes"], validate=True) for item in items]
+
+    def indexed(expected, count):
+        require(integer() == count == len(expected), "Recovery slot count differs")
+        for index, value in enumerate(stacks(expected)):
+            require(integer() == index and blob() == value, "Recovery indexed native item differs")
+
+    indexed(row["cargoBefore"], 36)
+    indexed(row["destinationBefore"], 27)
+    indexed(row["expectedDelivery"][:27], 27)
+    leftovers = stacks(row["expectedDelivery"][27:])
+    require(integer() == len(leftovers) == capture.get("overflow") == 11, "Recovery overflow count differs")
+    require(all(blob() == item for item in leftovers), "Recovery overflow bytes differ")
+    retained = stacks(row["expectedDelivery"][:2])
+    require(integer() == len(retained) == 2 and all(blob() == item for item in retained),
+            "Recovery retained fuel or rocket bytes differ")
+    require(stream.read(1) == b"", "Trailing recovery image bytes")
+    require(capture.get("cargoSlots") == 36 and capture.get("landingSlots") == 27, "Recovery capture dimensions differ")
+    observed = capture.get("overflowEvidence", [])
+    require(len(observed) == 2, "Missing native overflow identity witnesses")
+    prefix = filename.removesuffix(".pending") + "_" + capture["attempt"] + "_overflow_"
+    entity_ids = set()
+    for index, witness in enumerate(observed):
+        require(witness["index"] == index and witness["world"] == destination[0]
+                and witness["admitted"] is (index == 0), "Invalid native overflow witness")
+        require(witness["entity"] not in entity_ids, "Duplicate native overflow entity")
+        entity_ids.add(witness["entity"])
+        for admitted in (False, True):
+            evidence_path = path.parent / (prefix + str(index) + (".admitted" if admitted else ".intent"))
+            if admitted and index == 1:
+                require(not evidence_path.exists(), "Canceled overflow has admission record")
+                continue
+            require(evidence_path.is_file() and not evidence_path.is_symlink()
+                    and evidence_path.stat().st_size == 153, "Missing or malformed overflow evidence")
+            evidence = evidence_path.read_bytes()
+            require(hashlib.sha256(evidence[:-32]).digest() == evidence[-32:], "Overflow evidence checksum differs")
+            evidence_stream, read, number, _, _ = decoder(evidence[:-32])
+            require(number() == 0x47464f31 and read(1) == bytes([int(admitted)])
+                    and str(uuid.UUID(bytes=read(16))) == capture["attempt"] and number() == index,
+                    "Overflow evidence attempt or index differs")
+            require(str(uuid.UUID(bytes=read(16))) == witness["world"]
+                    and str(uuid.UUID(bytes=read(16))) == witness["entity"],
+                    "Overflow evidence native identity differs")
+            require(read(32) == hashlib.sha256(raw).digest()
+                    and read(32) == hashlib.sha256(leftovers[index]).digest()
+                    and evidence_stream.read(1) == b"", "Overflow evidence does not bind prepared item")
+
+
 def review_fixed(root):
     reports = []
     checked_images = 0
     for name, expected in FIXED_CASES.items():
         row = json.loads((root / (name + ".json")).read_text())
         checked_images += validate_images(row)
+        verify_recovery_record(root, row)
         require(row["case"] == name and row["ownerThread"] is True and row["invocationFailure"] is None,
                 name + ": fixture incomplete")
         require(row["cargoCapacity"] == 36 and row["destinationCapacity"] == 27, name + ": native dimensions differ")
@@ -281,7 +420,7 @@ def review_fixed(root):
             # This describes the still-placed source, not a second physical
             # fuel/rocket stack or a claim that uncertain cargo is saved.
             source_representation = ledger(row["expectedDelivery"][:2])
-        expected_cargo = row["cargoBefore"] if outcome == "rollback" else [None] * 36
+        expected_cargo = row["cargoBefore"] if outcome == "rollback" or name == "source_replaced" else [None] * 36
         if name == "cargo_replaced":
             expected_cargo = row["cargoBefore"][:35] + [row["replacement"]]
         require(row["cargoAfter"] == expected_cargo, name + ": exact source cargo disposition differs")
@@ -333,7 +472,7 @@ def review_fixed(root):
         physical = ledger(physical_items)
         foreign_items = ledger([row["replacement"]]) if name in (
             "transformed", "destination_slot_replaced", "destination_chest_replaced", "cargo_replaced") else collections.Counter()
-        wanted_payload = row["expectedDelivery"] if outcome == "commit" else row["cargoBefore"] if outcome == "rollback" else []
+        wanted_payload = row["expectedDelivery"] if outcome == "commit" else row["cargoBefore"] if outcome == "rollback" or name == "source_replaced" else []
         if name == "disappeared_admitted":
             wanted_payload = [row["cargoBefore"][25]]
         elif name in ("destination_block_replaced", "destination_chest_replaced"):

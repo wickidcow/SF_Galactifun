@@ -72,6 +72,7 @@ def controls(proof, log, evidence):
     ]
     with tempfile.TemporaryDirectory(prefix="galactifun-overflow-reader-controls-") as folder:
         temporary = Path(folder)
+        shutil.copytree(proof / "native-recovery-evidence", temporary / "native-recovery-evidence")
         for name in reader.FIXED_CASES:
             shutil.copyfile(proof / (name + ".json"), temporary / (name + ".json"))
         for label, name, mutate in mutations:
@@ -81,6 +82,177 @@ def controls(proof, log, evidence):
             target.write_text(json.dumps(row) + "\n")
             rejects(label, lambda: reader.review_fixed(temporary))
             shutil.copyfile(proof / (name + ".json"), target)
+
+        row = copy.deepcopy(originals["success"])
+        target = temporary / "success.json"
+        record = temporary / "native-recovery-evidence" / row["recoveryCapture"]["journalFile"]
+        original = record.read_bytes()
+        record.write_bytes(original[:-1])
+        row["recoveryCapture"]["journalSha256"] = digest(record)
+        target.write_text(json.dumps(row) + "\n")
+        rejects("truncated durable native journal with matching outer hash", lambda: reader.review_fixed(temporary))
+        record.write_bytes(original)
+        row = copy.deepcopy(originals["success"])
+        row["recoveryCapture"]["attempt"] = "00000000-0000-0000-0000-000000000000"
+        target.write_text(json.dumps(row) + "\n")
+        rejects("wrong durable recovery attempt", lambda: reader.review_fixed(temporary))
+        row = copy.deepcopy(originals["success"])
+        row["recoveryCapture"]["padNonCargo"][0] = None
+        target.write_text(json.dumps(row) + "\n")
+        rejects("missing non-cargo pad marker", lambda: reader.review_fixed(temporary))
+        row = copy.deepcopy(originals["success"])
+        row["recoveryCapture"]["landingStateItem"] = row["physicalFuelBefore"]["bytes"]
+        target.write_text(json.dumps(row) + "\n")
+        rejects("substituted native landing state", lambda: reader.review_fixed(temporary))
+        shutil.copyfile(proof / "success.json", target)
+        capture = originals["success"]["recoveryCapture"]
+        prefix = capture["journalFile"].removesuffix(".pending") + "_" + capture["attempt"] + "_overflow_"
+        admission = temporary / "native-recovery-evidence" / (prefix + "0.admitted")
+        original_admission = admission.read_bytes()
+        changed = bytearray(original_admission[:-32])
+        changed[41] ^= 1  # entity UUID starts after 4+1+16+4+16 bytes
+        admission.write_bytes(changed + hashlib.sha256(changed).digest())
+        rejects("overflow admission substituted entity with valid checksum", lambda: reader.review_fixed(temporary))
+        admission.write_bytes(original_admission)
+        canceled = temporary / "native-recovery-evidence" / (prefix + "1.admitted")
+        shutil.copyfile(admission, canceled)
+        rejects("canceled native overflow gains admission file", lambda: reader.review_fixed(temporary))
+        canceled.unlink()
+
+    release_rows = {name: json.loads((proof / (name + ".json")).read_text()) for name in
+                    ("journal_success", "journal_cancel", "journal_outcome_conflict", "journal_shared_destination")}
+    runner.verify_journal_release_receipts(release_rows)
+    for label, case, field, key, value in (
+        ("physically rolled back journal grants release", "journal_cancel", "failureGate", "mayReleaseLaunch", True),
+        ("legacy rollback accessor grants journal release", "journal_cancel", "failureGate", "rollbackComplete", True),
+        ("rollback completion evidence removed", "journal_cancel", "failureGate", "physicalRollbackComplete", False),
+        ("retry against retained journal grants release", "journal_cancel", "retryGate", "mayReleaseLaunch", True),
+        ("terminal collision falsely claims rollback", "journal_outcome_conflict", "failureGate", "physicalRollbackComplete", True),
+        ("shared landing refusal grants release", "journal_shared_destination", "failureGate", "mayReleaseLaunch", True),
+    ):
+        altered = copy.deepcopy(release_rows)
+        altered[case][field][key] = value
+        rejects(label, lambda: runner.verify_journal_release_receipts(altered))
+
+    saved = {}
+    for name in ("journal_success", "journal_cancel", "journal_outcome_conflict"):
+        before = json.loads((proof / (name + "-saved-before.json")).read_text())
+        after = json.loads((proof / (name + "-saved-after.json")).read_text())
+        runner.verify_saved_state(before, after, name)
+        runner.verify_saved_overflow_journal(proof / name, before, name)
+        saved[name] = (before, after)
+        original_hashes.update({str(p.resolve()): digest(p) for p in (proof / name).iterdir() if p.is_file()})
+
+    before, after = saved["journal_success"]
+    changed = copy.deepcopy(after)
+    changed["overflowEntities"][0]["uuid"] = changed["overflowEntities"][1]["uuid"]
+    rejects("saved overflow UUID substituted", lambda: runner.verify_saved_state(before, changed, "journal_success"))
+    changed = copy.deepcopy(after)
+    changed["foreignEntity"]["uuid"] = changed["overflowEntities"][0]["uuid"]
+    rejects("saved foreign entity replaced by owned UUID", lambda: runner.verify_saved_state(before, changed, "journal_success"))
+    changed = copy.deepcopy(before)
+    changed["overflowEntities"][0]["stack"] = copy.deepcopy(changed["overflowEntities"][1]["stack"])
+    # Even a matching before/after pair with valid native images must still bind
+    # the entity payload to its own original planned receipt, not another slot.
+    runner.verify_saved_state(changed, copy.deepcopy(changed), "journal_success")
+    rejects("matching saved images use wrong planned overflow stack",
+            lambda: runner.verify_saved_overflow_journal(proof / "journal_success", changed, "journal_success"))
+    changed = copy.deepcopy(before)
+    changed["retainedPayload"].reverse()
+    runner.verify_saved_state(changed, copy.deepcopy(changed), "journal_success")
+    rejects("matching saved snapshots substitute retained payload order",
+            lambda: runner.verify_saved_overflow_journal(proof / "journal_success", changed, "journal_success"))
+    rolled_before, rolled_after = saved["journal_cancel"]
+    changed = copy.deepcopy(rolled_after)
+    changed["overflowEntities"][0]["stack"] = copy.deepcopy(before["overflowEntities"][0]["stack"])
+    rejects("rolled back overflow reappears", lambda: runner.verify_saved_state(rolled_before, changed, "journal_cancel"))
+
+    with tempfile.TemporaryDirectory(prefix="galactifun-saved-entity-controls-") as folder:
+        target = Path(folder) / "journal_success"
+        shutil.copytree(proof / "journal_success", target)
+        intent = next(target.glob("*_overflow_0.intent"))
+        original = intent.read_bytes()
+        altered = bytearray(original[:-32])
+        altered[41] ^= 1
+        intent.write_bytes(altered + hashlib.sha256(altered).digest())
+        rejects("saved overflow intent wrong entity with valid checksum",
+                lambda: runner.verify_saved_overflow_journal(target, before, "journal_success"))
+        intent.write_bytes(original)
+        next(target.glob("*_overflow_0.admitted")).unlink()
+        rejects("saved overflow admission removed",
+                lambda: runner.verify_saved_overflow_journal(target, before, "journal_success"))
+
+    # These controls test the independent exit oracle only; real abrupt native
+    # evidence is produced by the separate clean-source CI lane.
+    marker = 'NATIVE_OVERFLOW_OBSERVATIONS_COMPLETE cases=20 actualFinishLaunch=true'
+    abrupt_log = marker + '\nSaved the game\n'
+    runner.validate_abrupt_exit(-9, abrupt_log, marker)
+    for label, code, log in (
+        ('graceful exit is not an abrupt crash', 0, abrupt_log),
+        ('missing save acknowledgement', -9, marker),
+        ('save acknowledgement precedes transfer', -9, 'Saved the game\n' + marker),
+        ('duplicate save acknowledgement', -9, abrupt_log + 'Saved the game\n'),
+        ('graceful shutdown before kill', -9, abrupt_log + 'Stopping server\n'),
+        ('incomplete fixture before kill', -9, abrupt_log + 'NATIVE_OVERFLOW_FIXTURE_INCOMPLETE\n'),
+    ):
+        rejects(label, lambda: runner.validate_abrupt_exit(code, log, marker))
+
+    ack = 'NATIVE_MID_TRANSFER_STORAGE_BASELINE_ACKNOWLEDGED pads=4'
+    runner.require_mid_transfer_baseline_acknowledgement(ack + '\n' + marker, marker)
+    for label, changed in (
+        ('missing initial core save acknowledgement', marker),
+        ('partial initial core save acknowledgement', ack.replace('pads=4', 'pads=3') + '\n' + marker),
+        ('late initial core save acknowledgement', marker + '\n' + ack),
+        ('duplicate initial core save acknowledgement', ack + '\n' + ack + '\n' + marker),
+        ('transfer before initial core save qualification', ack + '\n' + marker + '\nNATIVE_MID_TRANSFER_KILL_BOUNDARY'),
+    ):
+        rejects(label, lambda: runner.require_mid_transfer_baseline_acknowledgement(changed, marker))
+
+    # Independent SQLite prerequisite controls use a disposable database only.
+    # The real server database is inspected read-only, never seeded by this oracle.
+    import sqlite3
+    with tempfile.TemporaryDirectory(prefix="galactifun-db-controls-") as folder:
+        database = Path(folder) / "fixture.db"
+        witness = json.loads((proof / "journal_cancel-saved-before.json").read_text())
+        witnesses = {"journal_cancel": witness}
+        x, y, z = witness["source"]
+        pad, source = f"world;{x}:{y - 1}:{z}", f"world;{x}:{y}:{z}"
+        connection = sqlite3.connect(database)
+        try:
+            connection.executescript("CREATE TABLE block_record(loc TEXT,sf_id TEXT);"
+                                     "CREATE TABLE block_data(loc TEXT,data_key TEXT,data_val TEXT);"
+                                     "CREATE TABLE block_inventory(loc TEXT,i_slot INTEGER,i_item BLOB);")
+            for location, sf_id, metadata in ((pad, "LAUNCH_PAD_CORE", witness["padData"]),
+                                              (source, witness["sourceId"], witness["sourceData"])):
+                connection.execute("INSERT INTO block_record VALUES(?,?)", (location, sf_id))
+                for key, value in metadata.items():
+                    connection.execute("INSERT INTO block_data VALUES(?,?,?)",
+                                       (location, key, base64.b64encode(value.encode()).decode()))
+            for slot, item in list(enumerate(witness["cargo"])) + [(49, witness["fuel"])]:
+                if item is not None:
+                    connection.execute("INSERT INTO block_inventory VALUES(?,?,?)",
+                                       (pad, slot, b"SF2\0" + base64.b64decode(item["bytes"], validate=True)))
+            connection.commit()
+            original_hash = digest(database)
+            def check_database(path):
+                reader.require(all(not row["errors"] for row in runner.inspect_fixture_database(path, witnesses).values()),
+                               "Committed fixture database differs")
+            check_database(database)
+            for label, sql in (
+                    ("committed pad metadata omitted", "DELETE FROM block_data WHERE data_key='native-recovery-probe'"),
+                    ("committed source identity omitted", "DELETE FROM block_record WHERE sf_id='ROCKET_TIER_THREE'"),
+                    ("committed fuel slot omitted", "DELETE FROM block_inventory WHERE i_slot=49"),
+                    ("committed native item encoding changed", "UPDATE block_inventory SET i_item=substr(i_item,1,3) WHERE i_slot=0")):
+                mutated = Path(folder) / "mutated.db"
+                with sqlite3.connect(mutated) as clone:
+                    connection.backup(clone)
+                    clone.execute(sql)
+                rejects(label, lambda: check_database(mutated))
+                clone.close()
+                mutated.unlink()
+            reader.require(digest(database) == original_hash, "Read-only fixture oracle modified database")
+        finally:
+            connection.close()
 
     log_mutations = {
         "wrong declared transaction cause": full_log.replace(
